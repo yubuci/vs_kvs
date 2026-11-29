@@ -11,11 +11,17 @@ Roles (Level 2):
 Sharding (Level 3, --cluster): every key belongs to exactly one server (common/ring.py).
 A SET/GET for a key this server does not own is answered with ERR WRONG_NODE <port of the owner>.
 
+Sharding + replication (Level 4, --cluster with replicas >= 2): every key lives on its first
+`replicas` different servers on the ring (make_owners). Either owner accepts a write and sends
+it to the other owner(s) with REPL before answering OK. With replicas = 1 the code path is
+exactly the Level 3 one.
+
 Run (from the repository root):
     python -m server.server --port 5000                                   # standalone (Level 1)
     python -m server.server --port 5000 --role primary --peers 127.0.0.1:5001,127.0.0.1:5002
     python -m server.server --port 5001 --role backup --primary 127.0.0.1:5000
     python -m server.server --port 5000 --cluster servers_level3.json [--placement ring|modn] [--vnodes 50]
+    python -m server.server --port 5000 --cluster servers_level4.json [--replicas 2]
 """
 
 import argparse
@@ -24,13 +30,13 @@ import socket
 import threading
 
 from common.protocol import (
-    CMD_GET, CMD_REPL, CMD_SET, CMD_STATS, CMD_SYNC, ENCODING, ERR_UNKNOWN, ERR_VALUE,
+    CMD_GET, CMD_REPL, CMD_SET, CMD_STATS, CMD_SYNC, ENCODING, ERR_FULL, ERR_UNKNOWN, ERR_VALUE,
     RESP_NOT_FOUND, RESP_OK,
     LineTooLongError, encode_line, format_not_primary, format_stats, format_value,
     format_wrong_node, parse_line, read_line,
 )
 from common.config import ConfigError, load_shard_config
-from common.ring import make_placement, node_id
+from common.ring import MAX_NODES, make_owners, make_placement, node_id
 from server.replication import Replicator
 from server.store import Store
 from server.sync import pull_sync, serve_sync
@@ -48,12 +54,14 @@ class Node:
     replicator  Replicator of a primary; None otherwise
     primary     (host, port) of the primary, known to a backup; None otherwise
     placement   Level 3 only: function key -> node_id of the owner; None when not in a cluster
-    self_id     Level 3 only: this server's node_id, e.g. "127.0.0.1:5000"
-    ports       Level 3 only: node_id -> port, for the port in ERR WRONG_NODE
+    self_id     Level 3/4: this server's node_id, e.g. "127.0.0.1:5000"
+    ports       Level 3/4: node_id -> port, for the port in ERR WRONG_NODE
+    owners      Level 4 only: function key -> [owner, backup, ...]; None unless replicas >= 2
+    addrs       Level 4 only: node_id -> (host, port), the REPL target of another owner
     """
 
     def __init__(self, store, role=None, replicator=None, primary=None,
-                 placement=None, self_id=None, ports=None):
+                 placement=None, self_id=None, ports=None, owners=None, addrs=None):
         self.store = store
         self.role = role
         self.replicator = replicator
@@ -61,6 +69,8 @@ class Node:
         self.placement = placement
         self.self_id = self_id
         self.ports = ports or {}
+        self.owners = owners
+        self.addrs = addrs or {}
 
 
 def cluster_settings(config, host, port, placement=None, vnodes=None):
@@ -78,6 +88,40 @@ def cluster_settings(config, host, port, placement=None, vnodes=None):
         raise ValueError(f"this server ({self_id}) is not in the cluster list: {', '.join(nodes)}")
     ports = {node_id(s["host"], s["port"]): s["port"] for s in config["servers"]}
     return make_placement(mode, nodes, vnodes), self_id, ports, mode, vnodes
+
+
+def replica_settings(config, host, port, replicas, placement=None, vnodes=None):
+    """Level 4: what a server with replicas >= 2 needs, from a loaded cluster file.
+
+    Returns a dict:
+        owners      function key -> [owner, backup, ...] (make_owners)
+        self_id     this server's node_id
+        node_index  this server's position in the server list: the Store numbers its writes
+                    with it (seq = clock * 16 + node_index), so two servers never share a seq
+        ports       node_id -> port (for ERR WRONG_NODE)
+        addrs       node_id -> (host, port) of every server
+        peers       (host, port) of every OTHER server, for the Replicator
+    Raises ValueError for a bad replicas value, more than MAX_NODES servers, or if this
+    server is not in the list.
+    """
+    servers = config["servers"]
+    if replicas < 2 or replicas > len(servers):
+        raise ValueError(f"replicas must be between 2 and the number of servers ({len(servers)}), got {replicas}")
+    if len(servers) > MAX_NODES:
+        raise ValueError(f"at most {MAX_NODES} servers are supported with replicas >= 2, got {len(servers)}")
+    _placement, self_id, ports, mode, vnodes = cluster_settings(config, host, port, placement, vnodes)
+    nodes = [node_id(s["host"], s["port"]) for s in servers]
+    addrs = {node_id(s["host"], s["port"]): (s["host"], s["port"]) for s in servers}
+    return {
+        "owners": make_owners(mode, nodes, replicas, vnodes),
+        "self_id": self_id,
+        "node_index": nodes.index(self_id),
+        "ports": ports,
+        "addrs": addrs,
+        "peers": [addrs[n] for n in nodes if n != self_id],
+        "mode": mode,
+        "vnodes": vnodes,
+    }
 
 
 def parse_addr(text):
@@ -109,7 +153,20 @@ def execute_request(node, req):
     if not req.ok:
         return req.error                 # ERR KEY / ERR VALUE / ERR UNKNOWN
 
-    if node.placement is not None and req.cmd in (CMD_SET, CMD_GET):
+    if node.owners is not None:
+        # Level 4 (replicas >= 2): only the key's owners store, read or accept a REPL for it
+        if req.cmd in (CMD_SET, CMD_GET, CMD_REPL):
+            owners = node.owners(req.key)
+            if node.self_id not in owners:
+                return format_wrong_node(node.ports[owners[0]])
+            # TODO(Level 4, Stufe B): while SYNCING, answer SET/GET with ERR SYNCING (needs protocol 1.3)
+            if req.cmd == CMD_SET:
+                return replicated_set(node, req.key, req.value, owners)
+            if req.cmd == CMD_REPL:
+                err = node.store.apply_replicated(req.key, req.value, req.seq)
+                return err if err else RESP_OK   # ERR FULL tells the writer to roll back
+
+    elif node.placement is not None and req.cmd in (CMD_SET, CMD_GET):
         # Level 3: only the owner stores or reads a key; STATS is not checked (own count only)
         owner = node.placement(req.key)
         if owner != node.self_id:
@@ -144,6 +201,28 @@ def execute_request(node, req):
 
     # SYNC reaches this point only on a server that is not the primary (see handle_client)
     return ERR_UNKNOWN
+
+
+def replicated_set(node, key, value, owners):
+    """Level 4 write path (section 3.6): write here, copy to the other owner(s), roll back if full.
+
+    1. Write locally (set_ex). On error (ERR KEY / ERR VALUE / ERR FULL) answer it; nothing to copy.
+    2. Send REPL to the other owner(s). The store lock is already released: this is network I/O.
+    3. If another owner is full and the key is NEW here, roll back (remove_if_seq) and answer
+       ERR FULL: otherwise the key would silently live on one copy only.
+    4. Otherwise OK. "down"/"skipped" means the key is on one copy for now; the other owner
+       gets it with SYNC when it comes back.
+    """
+    err, seq, created = node.store.set_ex(key, value)
+    if err:
+        return err
+    targets = [node.addrs[owner] for owner in owners if owner != node.self_id]
+    result = node.replicator.replicate(seq, key, value, targets=targets)
+    if created and "full" in result.values():
+        # remove_if_seq: if a newer write reached the key meanwhile, it is kept
+        node.store.remove_if_seq(key, seq)
+        return ERR_FULL
+    return RESP_OK
 
 
 def handle_client(conn, addr, node):
@@ -261,20 +340,31 @@ def main():
                         help="with --cluster: overrides the placement from the file")
     parser.add_argument("--vnodes", type=int, default=None,
                         help="with --cluster: overrides the number of virtual nodes from the file")
+    parser.add_argument("--replicas", type=int, default=None,
+                        help="Level 4, with --cluster: copies per key; overrides the file (1 = Level 3)")
     args = parser.parse_args()
 
     # Level 3 options: sharding and replication are combined only in Level 4
     if args.cluster and args.role:
         parser.error("--cluster cannot be combined with --role (sharding + replication is Level 4)")
-    if not args.cluster and (args.placement is not None or args.vnodes is not None):
-        parser.error("--placement and --vnodes are only valid with --cluster")
+    if not args.cluster and (args.placement is not None or args.vnodes is not None or args.replicas is not None):
+        parser.error("--placement, --vnodes and --replicas are only valid with --cluster")
     if args.vnodes is not None and args.vnodes < 1:
         parser.error("--vnodes must be at least 1")
+    if args.replicas is not None and args.replicas < 1:
+        parser.error("--replicas must be at least 1")
     sharding = None
+    replication = None
     if args.cluster:
         try:
             config = load_shard_config(args.cluster)
-            sharding = cluster_settings(config, args.host, args.port, args.placement, args.vnodes)
+            # "replicas" in the file (Öğrenci2, config 1.3); missing = 1; --replicas overrides
+            replicas = args.replicas if args.replicas is not None else config.get("replicas", 1)
+            if replicas >= 2:
+                replication = replica_settings(config, args.host, args.port, replicas,
+                                               args.placement, args.vnodes)
+            else:
+                sharding = cluster_settings(config, args.host, args.port, args.placement, args.vnodes)
         except (ConfigError, ValueError) as e:
             parser.error(str(e))
 
@@ -294,9 +384,19 @@ def main():
     # Each log line starts with the port so the output of several servers can be told apart
     logging.basicConfig(level=logging.INFO, format=f"%(asctime)s [{args.port}] %(message)s", datefmt="%H:%M:%S")
 
-    # Only a primary replicates; a primary without --peers simply has no backups
-    replicator = Replicator(peers) if args.role == ROLE_PRIMARY else None
-    node = Node(Store(), role=args.role, replicator=replicator, primary=primary)
+    if replication:
+        # Level 4: Lamport numbering with this server's index; every other server is a REPL peer
+        replicator = Replicator(replication["peers"])
+        node = Node(Store(node_index=replication["node_index"], stride=MAX_NODES),
+                    replicator=replicator, self_id=replication["self_id"], ports=replication["ports"],
+                    owners=replication["owners"], addrs=replication["addrs"])
+        log.info("cluster: %s, placement %s, vnodes %s, replicas %s, %d servers, this server %s (index %s)",
+                 args.cluster, replication["mode"], replication["vnodes"], replicas,
+                 len(node.ports), node.self_id, replication["node_index"])
+    else:
+        # Only a primary replicates; a primary without --peers simply has no backups
+        replicator = Replicator(peers) if args.role == ROLE_PRIMARY else None
+        node = Node(Store(), role=args.role, replicator=replicator, primary=primary)
     if args.role:
         log.info("role: %s, peers: %s, primary: %s", args.role, peers, primary)
     if sharding:
