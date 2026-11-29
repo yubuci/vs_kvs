@@ -193,5 +193,131 @@ class TestStore(unittest.TestCase):
         self.assertEqual(s.get("k0"), "yeni")
         self.assertEqual(s.count(), MAX_KEYS)
 
+
+class TestLamportStore(unittest.TestCase):
+    """Level 4: Store(node_index, stride) numbers writes with a Lamport clock."""
+
+    def test_varsayilan_level1_3_gibi(self):
+        s = Store()
+        self.assertEqual([s.set(f"k{i}", "v")[1] for i in range(5)], [1, 2, 3, 4, 5])
+
+    def test_stride16_node_index2(self):
+        s = Store(node_index=2, stride=16)
+        seqs = [s.set(f"k{i}", "v")[1] for i in range(5)]
+        self.assertEqual(seqs, [18, 34, 50, 66, 82])               # clock 1..5, times 16, plus 2
+        self.assertTrue(all(seq % 16 == 2 for seq in seqs))
+
+    def test_lamport_gorulen_seqden_sonra_daha_buyuk(self):
+        # The example of section 3.1: a server that has seen a write must number its next write higher
+        s = Store(node_index=1, stride=16)
+        s.set("a", "v")                                           # seq 17, clock 1
+        self.assertIsNone(s.apply_replicated("b", "x", 1601))     # seen: clock 1601 // 16 = 100
+        err, seq = s.set("c", "v")
+        self.assertIsNone(err)
+        self.assertGreater(seq, 1601)
+        self.assertEqual(seq, 101 * 16 + 1)
+        self.assertEqual(seq % 16, 1)
+
+    def test_lamport_yok_sayilan_mesaj_da_saati_ilerletir(self):
+        s = Store(node_index=0, stride=16)
+        s.apply_replicated("k", "yeni", 9000)
+        s.apply_replicated("k", "eski", 4800)                     # ignored (older), but still "seen"
+        _, seq = s.set("x", "v")
+        self.assertGreater(seq, 9000)
+
+    def test_lamport_dolu_depoda_da_saati_ilerletir(self):
+        s = Store(node_index=0, stride=16)
+        for i in range(MAX_KEYS):
+            s.set(f"k{i}", "v")
+        self.assertEqual(s.apply_replicated("yeni", "v", 99_000), ERR_FULL)
+        _, seq = s.set("k0", "guncel")                            # update is allowed when full
+        self.assertGreater(seq, 99_000)
+
+    def test_farkli_node_index_ayni_seq_uretmez(self):
+        a, b = Store(node_index=0, stride=16), Store(node_index=1, stride=16)
+        seqs = []
+        # Interleave local writes and replication in both directions, as two owners would
+        for i in range(300):
+            writer, other = (a, b) if i % 3 else (b, a)
+            _, seq = writer.set(f"k{i % 40}", f"v{i}")
+            seqs.append(seq)
+            if i % 2:
+                other.apply_replicated(f"k{i % 40}", f"v{i}", seq)
+        self.assertEqual(len(seqs), len(set(seqs)))               # never the same seq twice
+        self.assertTrue(all(seq % 16 in (0, 1) for seq in seqs))
+
+    def test_iki_sahip_ayni_keyi_yazinca_sonra_gorulen_kazanir(self):
+        # Owner writes 120 times, the backup sees them all; then the backup writes once.
+        owner, backup = Store(node_index=0, stride=16), Store(node_index=2, stride=16)
+        for i in range(120):
+            _, seq = owner.set("k", f"eski{i}")
+            backup.apply_replicated("k", f"eski{i}", seq)
+        _, new_seq = backup.set("k", "yeni")                      # written while the owner is down
+        owner.apply_replicated("k", "yeni", new_seq)              # owner recovers via SYNC
+        self.assertEqual(owner.get("k"), "yeni")                  # the newer write wins
+
+    def test_gecersiz_parametreler(self):
+        for node_index, stride in [(0, 0), (-1, 16), (16, 16), (1, 1)]:
+            with self.subTest(node_index=node_index, stride=stride):
+                with self.assertRaises(ValueError):
+                    Store(node_index=node_index, stride=stride)
+
+
+class TestSetExUndRemove(unittest.TestCase):
+    def test_set_ex_created(self):
+        s = Store()
+        self.assertEqual(s.set_ex("k1", "a"), (None, 1, True))    # new key
+        self.assertEqual(s.set_ex("k1", "b"), (None, 2, False))   # update
+        self.assertEqual(s.set_ex("", "x"), (ERR_KEY, None, False))
+        self.assertEqual(s.set_ex("k2", ""), (ERR_VALUE, None, False))
+
+    def test_set_ex_dolu(self):
+        s = Store()
+        for i in range(MAX_KEYS):
+            s.set(f"k{i}", "v")
+        self.assertEqual(s.set_ex("yeni", "v"), (ERR_FULL, None, False))
+        self.assertEqual(s.set_ex("k0", "guncel")[2], False)
+
+    def test_set_ve_set_ex_ayni_numarayi_paylasir(self):
+        s = Store(node_index=3, stride=16)
+        self.assertEqual(s.set("a", "v"), (None, 19))
+        self.assertEqual(s.set_ex("b", "v"), (None, 35, True))
+        self.assertEqual(s.set("c", "v"), (None, 51))
+
+    def test_remove_if_seq_eslesirse_siler(self):
+        s = Store()
+        _, seq, created = s.set_ex("k1", "v")
+        self.assertTrue(created)
+        self.assertTrue(s.remove_if_seq("k1", seq))
+        self.assertIsNone(s.get("k1"))
+        self.assertEqual(s.count(), 0)
+
+    def test_remove_if_seq_araya_yeni_yazma_girdiyse_silmez(self):
+        s = Store()
+        _, first, _ = s.set_ex("k1", "ilk")
+        s.set("k1", "daha yeni")                                  # another write got in between
+        self.assertFalse(s.remove_if_seq("k1", first))
+        self.assertEqual(s.get("k1"), "daha yeni")
+        # The same holds when the newer write came by replication
+        _, mine, _ = s.set_ex("k2", "benim")
+        s.apply_replicated("k2", "baskasi", mine + 1)
+        self.assertFalse(s.remove_if_seq("k2", mine))
+        self.assertEqual(s.get("k2"), "baskasi")
+
+    def test_remove_if_seq_olmayan_key(self):
+        s = Store()
+        self.assertFalse(s.remove_if_seq("yok", 1))
+
+    def test_remove_yer_acar(self):
+        # A rolled-back write must give its slot back (capacity stays honest)
+        s = Store()
+        for i in range(MAX_KEYS - 1):
+            s.set(f"k{i}", "v")
+        _, seq, _ = s.set_ex("son", "v")
+        self.assertEqual(s.set("fazla", "v")[0], ERR_FULL)
+        s.remove_if_seq("son", seq)
+        self.assertIsNone(s.set("fazla", "v")[0])
+
+
 if __name__ == "__main__":
     unittest.main()
