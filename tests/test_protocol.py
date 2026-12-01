@@ -18,6 +18,8 @@ from common.protocol import (
     parse_entry, parse_not_primary,
     # Level 3
     ERR_WRONG_NODE, format_wrong_node, parse_wrong_node,
+    # Level 4
+    ERR_FULL, ERR_SYNCING,
 )
 
 
@@ -362,6 +364,31 @@ class TestParseWrongNode(unittest.TestCase):
         # The two redirects must never be confused with each other, in either direction
         self.assertIsNone(parse_wrong_node(format_not_primary(5000)))
         self.assertIsNone(parse_not_primary(format_wrong_node(5001)))
+
+
+class TestErrSyncing(unittest.TestCase):
+    """Level 4 (protocol 1.3): 'ERR SYNCING', sent by a restarted server that is still recovering."""
+
+    def test_exact_text(self):
+        # The text is part of the contract: server and client compare it with ==, so it must not drift
+        self.assertEqual(ERR_SYNCING, "ERR SYNCING")
+
+    def test_is_an_error_answer(self):
+        # run_once() decides the exit code with startswith("ERR"): a SYNCING answer must count as an error
+        self.assertTrue(ERR_SYNCING.startswith("ERR "))
+
+    def test_differs_from_every_other_error_code(self):
+        others = {ERR_KEY, ERR_VALUE, ERR_FULL, ERR_UNKNOWN, ERR_NOT_PRIMARY, ERR_WRONG_NODE}
+        self.assertNotIn(ERR_SYNCING, others)
+
+    def test_is_not_mistaken_for_a_redirect(self):
+        # The client calls parse_wrong_node on EVERY answer: SYNCING must pass through it as "no redirect"
+        self.assertIsNone(parse_wrong_node(ERR_SYNCING))
+        self.assertIsNone(parse_not_primary(ERR_SYNCING))
+
+    def test_is_not_a_valid_request(self):
+        # It is an answer, never a command: a server that receives it as a line says ERR UNKNOWN
+        self.assertEqual(parse_line(ERR_SYNCING).error, ERR_UNKNOWN)
 
 
 if __name__ == "__main__":

@@ -157,3 +157,46 @@ Level 2 kümesi (`servers.json`) değişmeden çalışmaya devam eder.
 - **Sunucu sayısı değişince key'ler taşınmaz:** yeni yapılandırmayla açılan küme boştur. Yer değiştirme
   oranı bu yüzden çevrimdışı ölçülür (`tests/measure_rebalance.py`).
 - Protokol ayrıntıları: `docs/protokol.md`, sürüm 1.2.
+
+## Level 4: sharding + replikasyon (N = 2)
+
+Level 3'te her key tek bir sunucudaydı: bir sunucu kapanınca key'lerin yaklaşık üçte biri
+okunamıyordu. Level 4'te her key ring'de saat yönündeki **ilk iki farklı sunucuda** durur
+(sahip + yedek). Bir sunucu kapanınca bütün key'ler okunabilir ve yazılabilir kalır.
+
+### Çalıştırma
+
+```bash
+# 1. Kümeyi başlat (servers_level4.json: 5000, 5001, 5002, "replicas": 2)
+python -m scripts.start_cluster --config servers_level4.json
+
+# 2. Başka bir terminalde: komutlar key'in sahibine, sahip kapalıysa yedeğe gider
+python -m client.client --cluster servers_level4.json SET k1 merhaba
+python -m client.client --cluster servers_level4.json GET k1
+python -m client.client --cluster servers_level4.json            # shell; STATS kopyaları da sayar
+
+# 3. Demo: 250 key, bir sunucuyu kapat, kapalıyken yaz, yeniden başlat
+python -m scripts.demo_level4
+python -m scripts.demo_level4 --verbose        # her key için cevabı kimin verdiği
+
+# 4. Gecikme: replicas 1 ve 2, ve sahip kapalıyken GET (failover bedeli)
+python -m tests.measure_latency --level 4
+```
+
+`servers.json` (Level 2) ve `servers_level3.json` (Level 3) değişmeden çalışmaya devam eder.
+`"replicas"` alanı olmayan bir dosya `replicas = 1` demektir, yani Level 3.
+
+### Bilmeniz gerekenler
+
+- **Kopya sayısı yalnızca dosyadan okunur** (`"replicas"`). Client'ta `--replicas` seçeneği yoktur:
+  client ve sunucuların paylaştığı tek şey dosyadır, ikinci bir ayar yalnızca onunla çelişebilirdi.
+- **Failover client'tadır:** client önce sahibi dener; bağlanamazsa, zaman aşımı olursa ya da sahip
+  `ERR SYNCING` derse (yeniden başladı, toparlanıyor) yedeğe gider. `NOT_FOUND` ya da `ERR FULL` gibi
+  normal cevaplar failover sebebi değildir.
+- **`STATS` kopyaları da sayar:** 250 key → toplam yaklaşık 500.
+- **Kapasite yarıya iner:** 3 sunucuda teorik üst sınır 3 × 256 / 2 = 384 key; pratikte ilk `ERR FULL`
+  yaklaşık 366'da gelir. Demo bu yüzden 600 değil 250 key kullanır.
+- **Windows'ta failover yavaştır:** Windows reddedilen bir bağlantıyı yaklaşık 2 sn bekletir. Sahip
+  kapalıyken her `GET` bu kadar gecikir (`measure_latency --level 4` bunu ayrıca ölçer).
+- **Okuma tek kopyadan yapılır:** yedek geride kaldıysa eski değer okunabilir (bilinen sınır, raporda).
+- Protokol ayrıntıları: `docs/protokol.md`, sürüm 1.3.

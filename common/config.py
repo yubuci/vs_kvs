@@ -22,6 +22,13 @@ import json
 
 from common.ring import DEFAULT_VNODES
 
+try:
+    from common.ring import MAX_NODES
+except ImportError:
+    # TODO(Level 4): TEMPORARY. MAX_NODES lives in common/ring.py on Öğrenci1's level4-server branch.
+    # Delete this try/except (keep only the import) as soon as that branch is merged into main.
+    MAX_NODES = 16
+
 ROLE_PRIMARY = "primary"
 ROLE_BACKUP = "backup"
 VALID_ROLES = (ROLE_PRIMARY, ROLE_BACKUP)
@@ -121,14 +128,18 @@ def load_servers(path="servers.json"):
 
 
 def load_shard_config(path="servers_level3.json"):
-    """Level 3: read and validate the sharding cluster file (servers_level3.json).
+    """Level 3/4: read and validate a sharding cluster file (servers_level3.json, servers_level4.json).
 
     File format:
-        {"placement": "ring", "vnodes": 50,
+        {"placement": "ring", "vnodes": 50, "replicas": 2,
          "servers": [{"host": "127.0.0.1", "port": 5000}, ...]}
 
-    Returns {"placement": "ring" | "modn", "vnodes": int, "servers": [{"host", "port"}, ...]}.
-    "placement" defaults to "ring" and "vnodes" to DEFAULT_VNODES when missing.
+    Returns {"placement": "ring" | "modn", "vnodes": int, "replicas": int, "servers": [{"host", "port"}, ...]}.
+    "placement" defaults to "ring", "vnodes" to DEFAULT_VNODES and "replicas" to 1 when missing.
+    replicas = 1 is exactly Level 3 (one copy per key); that is why servers_level3.json, which has
+    no "replicas" field, keeps working unchanged. Level 4 uses replicas = 2 (owner + backup).
+    replicas must be an int from 1 to the number of servers (a key cannot have more copies than
+    there are servers), and at most MAX_NODES servers are allowed (Level 4's seq format, see ring.py).
     The server order is kept (modn depends on it; the ring does not, but a stable order
     is still useful for messages and for the client's STATS listing).
     Raises ConfigError for every problem, in the same style as load_servers.
@@ -166,7 +177,17 @@ def load_shard_config(path="servers_level3.json"):
         host, port = _check_address(entry, where, seen)
         servers.append({"host": host, "port": port})
 
-    return {"placement": placement, "vnodes": vnodes, "servers": servers}
+    # Checked AFTER the server list: both limits below need to know how many servers there are.
+    if len(servers) > MAX_NODES:
+        raise ConfigError(f"{path}: at most {MAX_NODES} servers are supported, got {len(servers)}")
+
+    replicas = data.get("replicas", 1)
+    # bool first: True would otherwise pass as replicas = 1 (the same trap as port and vnodes)
+    if isinstance(replicas, bool) or not isinstance(replicas, int) or not 1 <= replicas <= len(servers):
+        raise ConfigError(f'{path}: "replicas" must be an integer from 1 to the number of servers '
+                          f"({len(servers)}), got {replicas!r}")
+
+    return {"placement": placement, "vnodes": vnodes, "replicas": replicas, "servers": servers}
 
 
 def primary_of(servers):

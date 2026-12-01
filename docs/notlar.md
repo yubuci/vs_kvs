@@ -308,3 +308,106 @@
 - **Gözlem (gerçek küme: `start_cluster --config servers_level3.json` + `ShardedClient`):** 600 `SET`'in hepsi `OK`; sunuculara 207 / 191 / 202 dağıldı, client'ın toplam `STATS`'ı 600. 60 key, sahibi olmayan sunucularda doğrudan sorulunca 120 isteğin 120'si `ERR WRONG_NODE` aldı. Sunucu, Öğrenci2'nin client'ı ve Öğrenci3'ün küme betiği birlikte doğru çalışıyor.
 - **Test:** Windows'ta 287 test geçti (235 sn). Süre, yeni küme testleri ve Windows'un kapalı porta bağlanmayı ancak timeout ile reddetmesi yüzünden uzun; aynı testler Linux'ta 19 sn sürüyor.
 - **Açık (Level 3'ten bağımsız):** `server.py`'de Level 2'den kalan `TODO: translate log and help texts from Turkish`. Türkçe log ve `--help` metinleri başka dosyalarda da var; teslimden önce ekipçe tek seferde çevrilecek.
+
+## 2026-12-01 (Öğrenci2, Level 4: protokol 1.3, yapılandırma, failover client, demo)
+
+**Yapılanlar (dal `level4-client`)**
+- Aşama A: `ERR_SYNCING` (`common/protocol.py`); `load_shard_config` artık `"replicas"` döndürüyor
+  (yoksa 1; tam sayı, `bool` değil, 1..sunucu sayısı) ve 16'dan fazla sunucuyu reddediyor;
+  `servers_level4.json`.
+- Aşama B: `ShardedClient(..., replicas=...)` failover ile; `last_server()`; `KVRoutingError`;
+  `--cluster` kopya sayısını dosyadan okuyor. Sahte sunucudaki ResourceWarning düzeltildi
+  (`_serve` soketi artık `finally` içinde kapatıyor).
+- Aşama C: `scripts/demo_level4.py`, `measure_latency --level 4`, `protokol.md` 1.3, README Level 4 bölümü.
+
+**Tasarım kararları (rapor notları)**
+- *Failover client'ta (Level 3'teki yönlendirme gibi).* Sunucular birbirine istek iletmez, böylece
+  basit kalırlar. Bedeli: her client sahibi önce dener; sahip kapalıyken her istek bir bağlantı
+  denemesi kadar gecikir (Windows'ta ~2 sn). Düzeltmesi arıza tespiti / heartbeat (Level 5).
+- *Neyin failover sebebi olduğu dar tutuldu:* yalnızca ulaşılamama, zaman aşımı ve `ERR SYNCING`.
+  `NOT_FOUND`, `ERR FULL` gibi cevaplar sunucunun gerçek cevabıdır; diğer kopyaya sormak onları gizlerdi.
+- *İkinci `WRONG_NODE` failover ile gizlenmez* (`KVRoutingError`). Bu bir yapılandırma hatasıdır;
+  diğer kopyaya gidip "çalışıyor" görünmek hatayı fark edilmez hâle getirirdi.
+- *`--replicas` client'ta yok.* Kopya sayısı client ile sunucuların ortak sözleşmesidir; tek kaynağı dosya.
+- *`STATS` toplamı kopyaları sayar* (protokol 1.3). Farklı key sayısı ≈ toplam / replicas.
+- *`ERR UNAVAILABLE` kaldırıldı:* 26.11'deki eski Level 4 taslağından kalmıştı, hiç uygulanmadı;
+  geri alma artık `ERR FULL` ile (plan 3.1).
+- *Okuma tek kopyadan (R = 1):* yedek geride kaldıysa eski değer okunabilir. CAP: burada
+  erişilebilirlik seçildi; W + R > N bunu çözer ama bir sunucu kapalıyken okumayı imkânsız kılar.
+
+**Gözlemler (Linux, Öğrenci1'in `level4-server` dalıyla birlikte; rapor için Windows'ta tekrarlanacak)**
+- Testler: `level4-client` tek başına 328, `level4-server` ile birlikte 373 test geçti.
+- Mutasyon denemesi: 9 bilerek bozulmuş sürümün hepsini testler yakaladı (protokol/config 4, client 5:
+  SYNCING atlanmıyor, routing hatası failover'la gizleniyor, yedek önce soruluyor, failover hiç yok,
+  `last_server` yanlış).
+- Demo adım 1–3 geçti: 250 key → `STATS 500` (170 / 158 / 172); 5000 kapalıyken 250/250 okunabilir,
+  5000'in sahibi olduğu 78 key'in hepsine yedek cevap verdi; kapalıyken 20 key yazıldı.
+- Demo adım 4 (beklendiği gibi) **başarısız**: yeniden başlayan sunucu boş ve hemen hazır,
+  20 key'e `NOT_FOUND` diyor. Sebep: sunucuda `SYNCING` durumu (Öğrenci1, Aşama B) ve
+  `recover_from_peers` (Öğrenci3) henüz yok. Bu tam olarak `ERR SYNCING`'in önlediği yanlış cevap.
+- Gecikme (Linux, medyan, 300 ölçüm): replicas 1 SET 0,057 / GET 0,054 ms; replicas 2 SET 0,136 /
+  GET 0,057 ms; sahip kapalıyken GET 0,099 ms. SET'in ~2,4 katı senkron `REPL`'den; GET değişmiyor
+  (tek kopyadan okuma). Linux reddedilen bağlantıyı anında bildiriyor; Windows'ta bu satır ~2 sn olacak.
+
+**Açık**
+- Geçici yedekler (`TODO(Level 4): TEMPORARY`): `make_owners` (`client.py`, `test_client_routing.py`,
+  `demo_level4.py`, `measure_latency.py`) ve `MAX_NODES` (`config.py`) `level4-server` main'e girince
+  silinecek; `stop_server` / `restart_server` / `wait_synced` (`demo_level4.py`) `level4-recovery` girince.
+  Öğrenci3'ün `restart_server` imzası planla aynıysa (`running, port`) demo değişmeden çalışır.
+- Windows'ta: tam test turu, `demo_level4`, `measure_latency --level 4` (gecikme tablosu rapora).
+
+### Rapor bölüm 6 (Probleme) için madde listesi — Level 3–4 (ortak iş, plan bölüm 9)
+
+Kaynak her maddenin sonunda (kim, notlar.md tarihi). Rapor yazarken ayrıntı oradan alınır.
+Her madde: **problem** → nasıl fark edildi → çözüm / karar.
+
+**Yerleştirme (Level 3)**
+1. **Python `hash()` süreçten sürece değişiyor** (`PYTHONHASHSEED`): client ve sunucu aynı key için farklı
+   sahip bulurdu. → md5 tabanlı `stable_hash`; testte Türkçe karakterli sabit değerler. (Öğrenci1, 21.11)
+2. **Key'in hash'i bir noktaya tam eşitse hangi sunucu?** İki cevap da doğru, ama herkes aynısını seçmeli.
+   → `bisect_right` (sonraki nokta), Öğrenci3'e bildirildi, bir test kararı sabitliyor. (Öğrenci1, 21.11)
+3. **Listede aynı sunucu iki kez → `nodes_for` sonsuz döngü.** Sözleşmede yoktu, kod okurken bulundu.
+   → `ValueError`. (Öğrenci1, 21.11)
+4. **`localhost` ile `127.0.0.1` iki farklı düğüm** (kimlik metin olarak karşılaştırılıyor). Level 2'deki
+   `mark_alive` tuzağının aynısı. → çözülmedi, kural: her yerde aynı yazım; bir test sınırı belgeliyor.
+   (Öğrenci1 21.11, Öğrenci2 25.11)
+5. **Aynı vnode sayısıyla bile dağılım port seçimine bağlı:** 5000–5002 → 191/202/207; 5400–5402 →
+   153/168/279 ve 23 `ERR FULL`. → raporda tek sayı yerine aralık; testler sabit sayı değil, ring'den
+   önceden hesaplanmış değeri bekliyor. (Öğrenci1 21.11, Öğrenci3 25.11)
+6. **"3 sunucu = 768 kayıt" yalnızca teorik:** ilk `ERR FULL` vnode 50'de ~720–740, vnode 1'de ~540.
+   → varsayılan 50 vnode; Fragestellung'daki kapasite iddiası Fazit'te nitelendirilecek. (Öğrenci3, 25.11)
+
+**Ekip çalışması ve araçlar**
+7. **Birbirini bekleyen fonksiyonlar** (`load_shard_config`, `format_wrong_node`, Level 4'te `make_owners`,
+   `MAX_NODES`, `restart_server`). → sözleşmeye uyan geçici yedekler (`try/except ImportError`,
+   `TODO(...)`), gerçek kod gelince siliniyor. Level 3'te yedeğin yerine gerçek fonksiyon gelince testler
+   değişmeden geçti: yedek sözleşmeye uygundu. (Öğrenci1 21.11 + 26.11, Öğrenci3 25.11, Öğrenci2 01.12)
+8. **Windows reddedilen bağlantıyı ~2 sn bekletiyor:** aynı testler Windows'ta 235 sn, Linux'ta 19 sn.
+   Level 4'te sahip kapalıyken her GET bu kadar gecikiyor. → zaman sınırlı testlerde kısa `timeout`;
+   gecikme tablosunda ayrı satır. (Öğrenci1 26.11, plan bölüm 11)
+9. **Kaynak sızıntısı:** `KVClient.close()` `makefile()` okuyucusunu kapatmıyordu (ResourceWarning); Level 4'te
+   aynı uyarı test sahte sunucusunda çıktı. → ikisi de kapatılıyor, test `fileno() == -1` ile doğruluyor.
+   (Öğrenci2 25.11 + 01.12)
+10. **Kodlama:** PowerShell `Get-Content` kodlama verilmeden Türkçe karakterleri bozdu. → `-Encoding utf8`;
+    komutlar kabuğa göre belgeleniyor. (Öğrenci2, 25.11)
+11. **Belge kayması:** `protokol.md` 5.4'teki eski Level 4 taslağı (rezervasyon + `ERR UNAVAILABLE`)
+    plandaki kararlarla çelişiyordu; kodda hiç yoktu. → sürüm 1.3'te kaldırıldı. Ders: protokol
+    belgesi her level başında plana karşı okunmalı. (Öğrenci2, 01.12)
+
+**Replikasyon (Level 4)**
+12. **İki sunucu da yazınca `seq` çakışır,** "hangisi yeni" cevapsız kalır. → Lamport saati,
+    `seq = saat × 16 + sunucu_sırası`; bedeli en fazla 16 sunucu. (Öğrenci1, 29.11)
+13. **Eşzamanlı yazma iki sahipte:** büyük `seq` kazanır (last-writer-wins); iki client da `OK` aldığı hâlde
+    bir yazma sessizce kaybolur. Kopyalar yine de **aynı değerde birleşiyor**: 120 key, iki sahibe aynı anda
+    5 tur yazma → farklı kalan key 0. (Öğrenci1 29.11; ölçüm Öğrenci2 01.12, Linux)
+14. **Kapasite iki kopyada:** diğer sahip doluysa key tek kopyada kalırdı. → yerel yazma geri alınıyor
+    (`remove_if_seq`), 2PC değil: kısa bir pencerede silinecek değer okunabilir. (Öğrenci1, 29.11)
+15. **Yeniden başlayan sunucu boş:** toparlanma bitmeden `GET`'e `NOT_FOUND` derdi (yalan cevap).
+    Demo adım 4 bunu gerçekten gösterdi (20 key'in 20'si `NOT_FOUND`). → `ERR SYNCING`, client diğer
+    kopyaya gider. (Öğrenci2, 01.12)
+16. **Arıza tespiti yok:** REPL'e bir kez cevap vermeyen eş "behind" olur ve SYNC isteyene kadar REPL almaz;
+    yalnızca kısa süre ulaşılamayan bir eş sessizce geride kalır. → bilinçli sınır, heartbeat Level 5.
+    (plan bölüm 11)
+17. **Mutasyon denemesinin bulduğu gereksiz kontrol:** sunucudaki `replicas` üst sınır kontrolü silinince
+    hiçbir test kırılmadı, çünkü `make_owners` aynı hatayı veriyor; kontrol yalnızca daha açık mesaj için.
+    Ders: kırılmayan mutasyon her zaman eksik test demek değildir. (Öğrenci1, 29.11)

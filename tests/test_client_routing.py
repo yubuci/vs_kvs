@@ -18,9 +18,18 @@ import threading
 import time
 import unittest
 
-from client.client import ClusterClient, KVClient, KVError, KVTimeout, ShardedClient, format_stats_report
+from client.client import (
+    ClusterClient, KVClient, KVError, KVRoutingError, KVTimeout, ShardedClient, format_stats_report,
+)
 from common.config import ConfigError
+from common.protocol import ERR_SYNCING
 from common.ring import make_placement, node_id
+
+try:
+    from common.ring import make_owners
+except ImportError:
+    # TODO(Level 4): TEMPORARY, same as in client/client.py. Remove when level4-server is in main.
+    from client.client import make_owners
 
 HOST = "127.0.0.1"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # repository root
@@ -64,8 +73,8 @@ class FakeServer:
             threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
 
     def _serve(self, conn):
+        reader = conn.makefile("r", encoding="utf-8", newline="\n")
         try:
-            reader = conn.makefile("r", encoding="utf-8", newline="\n")
             for line in reader:
                 line = line.rstrip("\r\n")
                 with self._lock:
@@ -75,6 +84,15 @@ class FakeServer:
                     conn.sendall((answer + "\n").encode("utf-8"))
         except OSError:
             pass                              # connection closed by the test
+        finally:
+            # The client may simply hang up (EOF ends the for loop). Without this, the socket
+            # was only closed by the garbage collector -> "ResourceWarning: unclosed socket".
+            # Closing twice (drop_connections also closes it) is harmless.
+            reader.close()
+            conn.close()
+            with self._lock:
+                if conn in self._conns:
+                    self._conns.remove(conn)
 
     def received(self):
         with self._lock:
@@ -680,6 +698,266 @@ class TestShardedCommandLine(FakeServerTestCase):
         result = self.run_client("--cluster", path, stdin="STATS\nexit\n")
         self.assertIn("EKSİK", result.stdout)
         self.assertIn(f"{node_id(*dead)}: ulaşılamıyor", result.stdout)
+
+
+# ---------------------------------------------------------------------------
+# Level 4: ShardedClient with replicas = 2 (failover)
+# ---------------------------------------------------------------------------
+
+def key_with_holders(owners, holders, prefix="k"):
+    """Find a key whose copy holders are exactly `holders` (in that order: [owner, backup])."""
+    for i in range(10000):
+        key = f"{prefix}{i}"
+        if owners(key) == holders:
+            return key
+    raise AssertionError(f"no key found for {holders}")
+
+
+class ReplicatedTestCase(ShardedTestCase):
+    def owner_and_backup(self, owner_response="OK", backup_response="OK", third_response="OK"):
+        """Three fake servers and a key whose owner is servers[0] and backup is servers[1].
+
+        Returns (owner, backup, third, key, client). The key is FOUND with make_owners (the single
+        source of truth), so the test never depends on hash values.
+        """
+        owner, backup, third = self.fake(owner_response), self.fake(backup_response), self.fake(third_response)
+        servers = [owner, backup, third]
+        owners = make_owners("ring", [node_id(*s.addr) for s in servers], 2, 50)
+        key = key_with_holders(owners, [node_id(*owner.addr), node_id(*backup.addr)])
+        client = self.sharded([shard_entry(s.addr) for s in servers], replicas=2)
+        return owner, backup, third, key, client
+
+    def sharded(self, entries, placement="ring", vnodes=50, timeout=2.0, replicas=1):
+        c = ShardedClient(entries, placement=placement, vnodes=vnodes, replicas=replicas, timeout=timeout)
+        self.addCleanup(c.close)
+        return c
+
+
+class TestFailoverRouting(ReplicatedTestCase):
+    def test_owner_up_only_the_owner_is_asked(self):
+        owner, backup, third, key, c = self.owner_and_backup("VALUE a", "VALUE b")
+        self.assertEqual(c.send_command(f"GET {key}"), "VALUE a")
+        self.assertEqual(owner.received(), [f"GET {key}"])
+        self.assertEqual(backup.connection_count, 0)                     # not even a TCP connection
+        self.assertEqual(third.connection_count, 0)
+        self.assertEqual(c.last_server(), node_id(*owner.addr))
+
+    def test_owner_down_the_backup_answers(self):
+        owner, backup, _third, key, c = self.owner_and_backup("VALUE a", "VALUE b")
+        owner.close()
+        self.assertEqual(c.send_command(f"GET {key}"), "VALUE b")
+        self.assertEqual(backup.received(), [f"GET {key}"])
+        self.assertEqual(c.last_server(), node_id(*backup.addr))         # the demo shows WHO answered
+
+    def test_set_fails_over_too(self):
+        # Plan 3.1: either owner accepts a write, so a SET must not fail just because the owner is down
+        owner, backup, third, key, c = self.owner_and_backup()
+        owner.close()
+        self.assertEqual(c.send_command(f"SET {key} merhaba dünya"), "OK")
+        self.assertEqual(backup.received(), [f"SET {key} merhaba dünya"])
+        self.assertEqual(third.received(), [])                          # never the non-holder
+
+    def test_owner_syncing_goes_to_the_backup(self):
+        owner, backup, _third, key, c = self.owner_and_backup(ERR_SYNCING, "VALUE b")
+        self.assertEqual(c.send_command(f"GET {key}"), "VALUE b")
+        self.assertEqual(owner.received(), [f"GET {key}"])               # asked once, then skipped
+        self.assertEqual(c.last_server(), node_id(*backup.addr))
+
+    def test_owner_comes_back_and_is_used_again(self):
+        # Failover is decided per command: nothing "remembers" that the owner was down
+        answers = iter([ERR_SYNCING])
+        owner, backup, _third, key, c = self.owner_and_backup(lambda line: next(answers, "VALUE a"), "VALUE b")
+        self.assertEqual(c.send_command(f"GET {key}"), "VALUE b")
+        self.assertEqual(c.send_command(f"GET {key}"), "VALUE a")
+        self.assertEqual(c.last_server(), node_id(*owner.addr))
+
+    def test_owner_timeout_goes_to_the_backup(self):
+        # The owner accepts the connection but never answers (a hung server)
+        owner, backup, third, key, _ = self.owner_and_backup(lambda line: None, "VALUE b")
+        c = self.sharded([shard_entry(s.addr) for s in (owner, backup, third)], replicas=2, timeout=0.3)
+        t0 = time.perf_counter()
+        self.assertEqual(c.send_command(f"GET {key}"), "VALUE b")
+        self.assertLess(time.perf_counter() - t0, 0.6)                   # ONE timeout, then the backup
+
+    def test_normal_answers_do_not_cause_failover(self):
+        # NOT_FOUND, ERR FULL and ERR KEY are the server's real answer: the backup must NOT be asked
+        for answer in ("NOT_FOUND", "ERR FULL", "ERR KEY", "ERR UNKNOWN"):
+            with self.subTest(answer=answer):
+                owner, backup, _third, key, c = self.owner_and_backup(answer, "VALUE b")
+                self.assertEqual(c.send_command(f"GET {key}"), answer)
+                self.assertEqual(backup.connection_count, 0)
+
+    def test_both_copies_down_names_both_addresses(self):
+        owner, backup, third, key, c = self.owner_and_backup()
+        owner.close()
+        backup.close()
+        with self.assertRaises(KVError) as ctx:
+            c.send_command(f"GET {key}")
+        message = str(ctx.exception)
+        self.assertIn(node_id(*owner.addr), message)
+        self.assertIn(node_id(*backup.addr), message)
+        self.assertEqual(third.received(), [])                          # a non-holder is never asked
+        self.assertIsNone(c.last_server())
+
+    def test_one_down_one_syncing_is_an_error_too(self):
+        owner, backup, _third, key, c = self.owner_and_backup("OK", ERR_SYNCING)
+        owner.close()
+        with self.assertRaises(KVError) as ctx:
+            c.send_command(f"GET {key}")
+        self.assertIn(ERR_SYNCING, str(ctx.exception))
+
+    def test_failed_command_does_not_break_the_next_one(self):
+        owner, backup, _third, key, c = self.owner_and_backup("VALUE a", "VALUE b")
+        other = key_with_holders(make_owners("ring", list(c.stats_per_server()), 2, 50),
+                                 [node_id(*backup.addr), node_id(*owner.addr)], prefix="x")
+        owner.close()
+        self.assertEqual(c.send_command(f"GET {other}"), "VALUE b")      # backup is the OWNER of this key
+        self.assertEqual(c.send_command(f"GET {key}"), "VALUE b")
+
+
+class TestFailoverRedirect(ReplicatedTestCase):
+    def test_wrong_node_is_still_followed_once(self):
+        real = self.fake("VALUE x")
+        owner, backup, _third, key, c = self.owner_and_backup(lambda line: f"ERR WRONG_NODE {real.port}")
+        self.assertEqual(c.send_command(f"GET {key}"), "VALUE x")
+        self.assertEqual(backup.connection_count, 0)
+        self.assertEqual(c.last_server(), node_id(*real.addr))           # the redirect target answered
+
+    def test_disagreeing_servers_raise_and_do_not_fail_over(self):
+        # A config bug must stay visible: the backup is NOT asked to hide it, and there is no loop
+        a = self.fake()
+        owner, backup, _third, key, c = self.owner_and_backup(lambda line: f"ERR WRONG_NODE {a.port}")
+        a.response = lambda line: f"ERR WRONG_NODE {owner.port}"
+        with self.assertRaises(KVRoutingError) as ctx:
+            c.send_command(f"GET {key}")
+        self.assertIn("anlaşamıyor", str(ctx.exception))
+        self.assertEqual((len(owner.received()), len(a.received())), (1, 1))
+        self.assertEqual(backup.connection_count, 0)
+
+    def test_routing_error_is_a_kverror(self):
+        self.assertTrue(issubclass(KVRoutingError, KVError))             # run_once / the shell catch it
+
+
+class TestReplicasOne(ReplicatedTestCase):
+    """replicas = 1 must be Level 3, bit for bit (the Level 3 classes above already run with it)."""
+
+    def test_no_failover_and_no_syncing_skip(self):
+        servers, entries = self.three(ERR_SYNCING)
+        c = self.sharded(entries, replicas=1)
+        # Level 3 servers never send SYNCING; if one did, a replicas = 1 client returns it unchanged
+        self.assertEqual(c.send_command("GET k1"), ERR_SYNCING)
+        self.assertEqual(sum(s.connection_count for s in servers), 1)
+
+    def test_owner_down_message_is_unchanged(self):
+        servers, entries = self.three()
+        dead_key = key_owned_by(self.place_for(servers), node_id(*servers[0].addr))
+        servers[0].close()
+        c = self.sharded(entries, replicas=1)
+        with self.assertRaises(KVError) as ctx:
+            c.send_command(f"GET {dead_key}")
+        self.assertIn("failover yok", str(ctx.exception))
+
+    def test_same_owner_as_make_placement(self):
+        # The ring.py contract the whole replicas = 1 promise rests on
+        ids = [f"127.0.0.1:{5000 + i}" for i in range(3)]
+        for mode in ("ring", "modn"):
+            place, owners = make_placement(mode, ids, 50), make_owners(mode, ids, 1, 50)
+            for i in range(2000):
+                self.assertEqual(owners(f"k{i}"), [place(f"k{i}")])
+
+
+class TestReplicatedConstruction(ReplicatedTestCase):
+    def test_replicas_out_of_range_is_rejected(self):
+        _, entries = self.three()
+        for replicas in (0, 4):
+            with self.subTest(replicas=replicas), self.assertRaises(ValueError):
+                ShardedClient(entries, replicas=replicas)
+
+    def test_holders_are_different_servers_and_spread(self):
+        servers, entries = self.three()
+        c = self.sharded(entries, replicas=2)
+        owners = make_owners("ring", [node_id(*s.addr) for s in servers], 2, 50)
+        firsts = set()
+        for i in range(300):
+            holders = owners(f"key{i}")
+            self.assertEqual(len(set(holders)), 2)
+            firsts.add(holders[0])
+            c.send_command(f"SET key{i} v")
+        self.assertEqual(len(firsts), 3)                                 # every server owns some keys
+        self.assertEqual(sum(len(s.received()) for s in servers), 300)   # owners up: one request per SET
+
+    def test_modn_failover_uses_the_next_server_in_the_list(self):
+        servers, entries = self.three("VALUE x")
+        c = self.sharded(entries, placement="modn", replicas=2)
+        ids = [node_id(*s.addr) for s in servers]
+        key = key_with_holders(make_owners("modn", ids, 2), [ids[2], ids[0]])   # wraps around the end
+        servers[2].close()
+        c.send_command(f"GET {key}")
+        self.assertEqual(c.last_server(), ids[0])
+
+    def test_last_server_is_none_before_any_command_and_after_stats(self):
+        servers, entries = self.three("STATS 1")
+        c = self.sharded(entries, replicas=2)
+        self.assertIsNone(c.last_server())
+        c.send_command("SET")                                            # no key: the first server
+        self.assertEqual(c.last_server(), node_id(*servers[0].addr))
+        self.assertEqual(c.send_command("STATS"), "STATS 3")             # copies included
+        self.assertIsNone(c.last_server())
+
+    def test_describe_mentions_the_copies(self):
+        _, entries = self.three()
+        self.assertIn("2 kopya", self.sharded(entries, replicas=2).describe())
+        self.assertNotIn("kopya", self.sharded(entries).describe())       # Level 3 text unchanged
+
+
+class TestReplicatedCommandLine(FakeServerTestCase):
+    """`--cluster` reads "replicas" from the file; there is no --replicas option on the client."""
+
+    def run_client(self, *args):
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        return subprocess.run([sys.executable, "-m", "client.client", *args], cwd=ROOT, env=env,
+                              capture_output=True, text=True, encoding="utf-8", timeout=20)
+
+    def level4_file(self, servers, replicas=2):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "servers_level4.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"placement": "ring", "vnodes": 50, "replicas": replicas,
+                       "servers": [shard_entry(s.addr) for s in servers]}, f)
+        return path
+
+    def setup_owner_down(self):
+        owner, backup, third = self.fake(), self.fake("VALUE yedek"), self.fake()
+        servers = [owner, backup, third]
+        owners = make_owners("ring", [node_id(*s.addr) for s in servers], 2, 50)
+        key = key_with_holders(owners, [node_id(*owner.addr), node_id(*backup.addr)])
+        owner.close()
+        return servers, key
+
+    def test_replicas_from_the_file_enables_failover(self):
+        servers, key = self.setup_owner_down()
+        result = self.run_client("--cluster", self.level4_file(servers), "GET", key)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "VALUE yedek"))
+
+    def test_without_replicas_in_the_file_there_is_no_failover(self):
+        servers, key = self.setup_owner_down()
+        result = self.run_client("--cluster", self.level4_file(servers, replicas=1), "GET", key)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("failover yok", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_bad_replicas_in_the_file_is_a_clear_error(self):
+        servers = [self.fake(), self.fake()]
+        result = self.run_client("--cluster", self.level4_file(servers, replicas=3), "GET", "k1")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("replicas", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_there_is_no_replicas_option(self):
+        result = self.run_client("--cluster", "servers_level4.json", "--replicas", "2", "GET", "k1")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unrecognized arguments: --replicas", result.stderr)   # argparse, not a network error
 
 
 if __name__ == "__main__":
