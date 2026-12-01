@@ -309,6 +309,46 @@
 - **Test:** Windows'ta 287 test geçti (235 sn). Süre, yeni küme testleri ve Windows'un kapalı porta bağlanmayı ancak timeout ile reddetmesi yüzünden uzun; aynı testler Linux'ta 19 sn sürüyor.
 - **Açık (Level 3'ten bağımsız):** `server.py`'de Level 2'den kalan `TODO: translate log and help texts from Turkish`. Türkçe log ve `--help` metinleri başka dosyalarda da var; teslimden önce ekipçe tek seferde çevrilecek.
 
+## 2026-11-29 (Öğrenci1, Level 4: kopyalı sharding, Aşama A ve B)
+
+Hedef: her key iki farklı sunucuda dursun; bir sunucu kapanınca key kaybolmasın. Level 3'teki tek sahip yerine artık her key'in bir **sahip listesi** var: ring'de key'den sonra gelen ilk iki farklı sunucu.
+
+### Aşama A: ring.py, store.py, replication.py (commit c3b51fd)
+- **`make_owners(mode, nodes, n)`:** key → `[sahip, yedek, …]`. `ring` modunda `HashRing.nodes_for(key, n)`, `modn` modunda listede ardışık n sunucu. `n=1` iken 10.000 key'de `make_placement` ile birebir aynı sonuç veriyor (test var): Level 3 bozulmuyor. `n` sunucu sayısından büyükse `ValueError`, çünkü aynı sunucu iki kez sayılırsa ikinci kopya aslında yok demektir.
+- **Lamport saati (`Store(node_index, stride=16)`):** Level 2'de seq'i yalnızca primary üretiyordu, artık iki sahip de yazabiliyor. İki sunucu kendi sayacını tutarsa aynı seq iki farklı yazmaya verilebilir ve "hangisi yeni" sorusu cevapsız kalır. Çözüm: `seq = saat * 16 + node_index`.
+  - Son kısım sunucunun listedeki sırası olduğu için iki sunucu asla aynı seq'i üretmez; eşitlik olmaz.
+  - Gelen her REPL'de `saat = max(saat, seq // 16)`: bir sunucu diğerinin yazdığını gördükten sonra yaptığı yazma her zaman daha büyük seq alır (Lamport 1978). Test: 1601'i gören 1 numaralı sunucunun sonraki yazması 1617.
+  - Bedeli: en fazla 16 sunucu (`MAX_NODES`). Ödev için yeterli; daha fazlası için stride büyütülür.
+- **`set_ex` ve `remove_if_seq`:** `set_ex` key'in yeni mi oluştuğunu da söylüyor (geri alma kararı buna bağlı). `remove_if_seq(key, seq)` key'i yalnızca saklı seq hâlâ bizimkiyse siler; arada daha yeni bir yazma geldiyse ona dokunmaz.
+- **`replicate(..., targets=[...])`:** hedef başına sonuç döndürüyor: `ok`, `full`, `down`, `skipped`. Level 4'te `full` gelince hedef "behind" işaretlenmiyor, çünkü sorun senkron kaybı değil; yazan sunucu kendi yazmasını geri alıyor. Level 2 (`targets=None`) davranışı aynı kaldı.
+- **Test:** 319 test (Windows'ta 240 sn). 10 bilerek bozulmuş sürümün hepsi yakalandı (saat güncellemesi silinmiş, `remove_if_seq` seq'e bakmıyor, `created` hep True, `modn` başa dönmüyor vb.).
+
+### Aşama B: server.py (commit cd9e9cc)
+- **Sahiplik:** `replicas ≥ 2` iken SET/GET/REPL yalnızca key'in iki sahibinde kabul ediliyor. Üçüncü sunucu `ERR WRONG_NODE <ilk sahibin portu>` diyor. İlk sahip seçildi çünkü Level 3'teki tek sahip de oydu; client'ın yönlendirmesi değişmiyor.
+- **Yazma yolu (`replicated_set`):**
+  1. Önce kendi deposuna yaz. Hata varsa (KEY / VALUE / kendi deposu dolu) dön; kimseye kopya gönderme.
+  2. Diğer sahibe REPL gönder (kendine değil). Depo kilidi bu sırada bırakılmış durumda, çünkü bu ağ işi.
+  3. Diğer sahip `full` dediyse **ve key burada yeni oluştuysa** geri al ve `ERR FULL` dön. Geri almasaydık client hata görmeyecek ama key sessizce tek kopyada kalacaktı.
+  4. Key zaten vardıysa (güncelleme) geri alma yok: diğer sahipte de var, orada FULL çıkmaz.
+  5. `down` / `skipped` → yine `OK`. Key şimdilik tek kopyada; diğer sunucu dönünce SYNC ile alacak. Burada erişilebilirliği seçtik: bir sahip kapalıyken yazmaları reddetmek Level 4'ün amacına (kapanan sunucuya rağmen çalışmak) ters düşerdi.
+- **REPL kabulü:** Level 2'de yalnızca backup kabul ediyordu, artık key'in sahibi olan her sunucu. REPL bir daha iletilmiyor (iki sahip arasında döngü olmasın; test var).
+- **`--replicas`:** önce komut satırı, yoksa dosyadaki `"replicas"`, o da yoksa 1. `replicas=1` iken kod Level 3 yolundan geçiyor; eski 319 testin hepsi değişmeden geçti. Hatalı değer, 16'dan fazla sunucu ya da `--cluster` olmadan `--replicas` → çıkış kodu 2.
+- **Gözlem (gerçek 3 sunucu, `--replicas 2`):**
+  - 150 key yazıldı, her biri iki sahipten dönüşümlü. Diğer sahipten okununca aynı değer geldi, üçüncü sunucu doğru portu gösterdi. `STATS` 105 / 106 / 89, toplam 300 = 2 × 150: her key iki kez sayılıyor (STATS kopya sayar, farklı key saymaz).
+  - Bir sunucu 256 key ile dolduruldu. Sahipleri o sunucu olan yeni bir key öbür sahibe yazılınca `ERR FULL` döndü ve key orada da kalmadı (`STATS 0`). Dolu sunucudaki var olan bir key'in güncellenmesi `OK`.
+- **Test:** 332 test (Windows'ta 231 sn). 7 bozulmuş sürümden 6'sı yakalandı. Yakalanmayan "replicas üst sınır kontrolü silinmiş" sürümü: `make_owners` aynı hatayı kendisi de verdiği için davranış değişmiyor; kontrol yalnızca daha erken ve açık bir hata mesajı için duruyor.
+
+### Bilinen sınırlar (rapor: Diskussion)
+- **Geri alma 2PC değil.** Yazma önce yerelde yapılıyor, sonra gerekirse siliniyor. Bu arada (birkaç ms) başka bir client o key'i okuyup sonradan silinecek değeri görebilir. Sunucu tam bu arada çökerse key tek kopyada kalır. İki aşamalı commit bunu önlerdi ama her yazmada bir tur daha ve "hazır" durumunun saklanmasını gerektirirdi; ödevin ölçeği için bu basit yöntemi seçtik.
+- **Aynı anda iki sahipten yazma:** daha büyük seq kazanır (last-writer-wins). Eşitlik olamaz ama iki yazmadan biri sessizce kaybolur; client ikisine de `OK` almıştır.
+- **Dynamo ile fark:** Dynamo'daki preference list fikrini (ring'de ardışık n sunucu) aldık, ama sloppy quorum ve hinted handoff yok: sahip kapalıysa yazma başka bir sunucuya gitmiyor, tek kopyada kalıyor.
+
+### Açık
+- **SYNCING:** yeniden başlayan sunucu önce diğer sahiplerden veriyi çekmeli, bu sürede SET/GET'e `ERR SYNCING` demeli. `server.py`'de `TODO(Level 4, Stufe B)` olarak duruyor. Öğrenci2'nin protokol 1.3'ünü (`ERR_SYNCING`) ve Öğrenci3'ün `recover_from_peers` / `serve_sync(want=)` işini bekliyor.
+- **Config:** `load_shard_config` henüz `"replicas"` alanını döndürmüyor (Öğrenci2). O zamana kadar sunucular `--replicas 2` ile başlatılıyor; alan eklenince kod değişmeden çalışacak.
+- **main:** Aşama A ve B şu an yalnızca `level4-server` branch'inde; 1 Aralık'a kadar main'e alınacak.
+
+
 ## 2026-12-01 (Öğrenci2, Level 4: protokol 1.3, yapılandırma, failover client, demo)
 
 **Yapılanlar (dal `level4-client`)**

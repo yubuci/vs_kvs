@@ -1,14 +1,18 @@
 """
-Placement of keys on servers (Level 3): consistent hashing and hash mod N.
+Placement of keys on servers: consistent hashing and hash mod N.
 
-The one place that decides which server owns a key. Client, server and the
-measurement scripts all call make_placement(); nobody computes placement by hand.
+The one place that decides which server(s) hold a key. Client, server and the
+measurement scripts all call make_placement() (Level 3: one owner) or
+make_owners() (Level 4: owner + backup); nobody computes placement by hand.
 """
 
 import bisect
 import hashlib
 
 DEFAULT_VNODES = 50
+
+# Level 4: seq = clock * 16 + node_index (server/store.py), so a node index must fit in 0..15
+MAX_NODES = 16
 
 
 def node_id(host, port):
@@ -90,4 +94,30 @@ def make_placement(mode, nodes, vnodes=DEFAULT_VNODES):
         if not nodes:
             raise ValueError("modn needs at least one node")
         return lambda key: modn_node_for(key, nodes)
+    raise ValueError(f"unknown placement mode: {mode!r}")
+
+
+def make_owners(mode, nodes, n, vnodes=DEFAULT_VNODES):
+    """Level 4: return a function key -> [owner, backup, ...], the n DIFFERENT nodes holding the key.
+
+    mode "ring": the first n different physical nodes clockwise (HashRing.nodes_for).
+    mode "modn": i = stable_hash(key) % len(nodes); nodes[i], nodes[i+1], ... wrapping around.
+    With n = 1 the first element is exactly what make_placement() returns (Level 3).
+    """
+    nodes = list(nodes)
+    if n < 1 or n > len(nodes):
+        raise ValueError(f"n must be between 1 and the number of nodes ({len(nodes)}), got {n}")
+    if mode == "ring":
+        ring = HashRing(nodes, vnodes)                    # built once, not per key
+        return lambda key: ring.nodes_for(key, n)
+    if mode == "modn":
+        if len(set(nodes)) != len(nodes):
+            raise ValueError("duplicate node in the list")   # would give the same node twice
+        count = len(nodes)
+
+        def owners(key):
+            i = stable_hash(key) % count
+            return [nodes[(i + k) % count] for k in range(n)]   # n consecutive nodes, wrapping
+
+        return owners
     raise ValueError(f"unknown placement mode: {mode!r}")

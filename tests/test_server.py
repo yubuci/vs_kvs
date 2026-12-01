@@ -21,7 +21,7 @@ from common.config import ConfigError, load_shard_config
 from common.ring import HashRing, modn_node_for
 from server.server import (
     ROLE_BACKUP, ROLE_PRIMARY, Node, cluster_settings, execute, handle_client,
-    parse_addr, parse_peers, serve,
+    parse_addr, parse_peers, replica_settings, serve,
 )
 from server.store import Store
 
@@ -359,6 +359,171 @@ class TestClusterKomutSatiri(unittest.TestCase):
         r = self.run_server("--port", "5000", "--placement", "modn")
         self.assertEqual(r.returncode, 2)
         r = self.run_server("--port", "5000", "--cluster", self.write_config(), "--vnodes", "0")
+        self.assertEqual(r.returncode, 2)
+
+
+# ---------------------------------------------------------------------------------------------
+# Level 4: sharding + replication (replicas >= 2)
+# ---------------------------------------------------------------------------------------------
+
+class ScriptedReplicator:
+    """Stands in for the Replicator: records each replicate() call and answers with a fixed result."""
+
+    def __init__(self, result="ok"):
+        self.result = result             # "ok" | "full" | "down" | "skipped" for every target
+        self.calls = []
+
+    def replicate(self, seq, key, value, targets=None):
+        self.calls.append((seq, key, value, list(targets)))
+        return {addr: self.result for addr in targets}
+
+
+def replicated_node(port, result="ok", config=CONFIG3, replicas=2):
+    """A Level 4 Node (replicas >= 2) of the 3-server cluster, with a scripted replicator."""
+    rs = replica_settings(config, HOST, port, replicas)
+    node = Node(Store(node_index=rs["node_index"], stride=16), replicator=ScriptedReplicator(result),
+                self_id=rs["self_id"], ports=rs["ports"], owners=rs["owners"], addrs=rs["addrs"])
+    return node
+
+
+def key_with_owners(owners_fn, first, second, prefix="k"):
+    """First key whose owner list is exactly [first, second] (ports)."""
+    want = [f"{HOST}:{first}", f"{HOST}:{second}"]
+    return next(k for k in (f"{prefix}{i}" for i in range(10_000)) if owners_fn(k) == want)
+
+
+class TestReplicaSettings(unittest.TestCase):
+    def test_ayarlar(self):
+        rs = replica_settings(CONFIG3, HOST, 5001, 2)
+        self.assertEqual(rs["self_id"], "127.0.0.1:5001")
+        self.assertEqual(rs["node_index"], 1)                     # position in the server list
+        self.assertEqual(rs["peers"], [(HOST, 5000), (HOST, 5002)])
+        ring = HashRing(list(rs["ports"]))
+        for i in range(300):
+            self.assertEqual(rs["owners"](f"k{i}"), ring.nodes_for(f"k{i}", 2))
+
+    def test_hatalar(self):
+        for replicas in (1, 4):                                   # 1 is Level 3; 4 > 3 servers
+            with self.assertRaises(ValueError):
+                replica_settings(CONFIG3, HOST, 5000, replicas)
+        with self.assertRaises(ValueError):
+            replica_settings(CONFIG3, HOST, 5009, 2)              # not in the list
+        many = {"placement": "ring", "vnodes": 50,
+                "servers": [{"host": HOST, "port": 6000 + i} for i in range(17)]}
+        with self.assertRaises(ValueError):
+            replica_settings(many, HOST, 6000, 2)                 # more than MAX_NODES
+
+
+class TestReplicatedExecute(unittest.TestCase):
+    def setUp(self):
+        self.nodes = {p: replicated_node(p) for p in (5000, 5001, 5002)}
+        self.owners = self.nodes[5000].owners
+
+    def test_iki_sahip_kabul_ucuncusu_wrong_node(self):
+        for i in range(200):
+            key = f"k{i}"
+            owner_ports = [int(n.split(":")[1]) for n in self.owners(key)]
+            third = ({5000, 5001, 5002} - set(owner_ports)).pop()
+            for p in owner_ports:
+                self.assertEqual(execute(self.nodes[p], f"SET {key} v{i}"), "OK", key)
+                self.assertEqual(execute(self.nodes[p], f"GET {key}"), f"VALUE v{i}", key)
+            # the third server points to the FIRST owner
+            self.assertEqual(execute(self.nodes[third], f"SET {key} x"), f"ERR WRONG_NODE {owner_ports[0]}")
+            self.assertEqual(execute(self.nodes[third], f"GET {key}"), f"ERR WRONG_NODE {owner_ports[0]}")
+            self.assertIsNone(self.nodes[third].store.get(key))
+
+    def test_set_diger_sahibe_repl_gonderir(self):
+        key = key_with_owners(self.owners, 5000, 5002)
+        node = self.nodes[5002]                                   # the backup accepts the write
+        self.assertEqual(execute(node, f"SET {key} merhaba dünya"), "OK")
+        [(seq, k, v, targets)] = node.replicator.calls
+        self.assertEqual((k, v, targets), (key, "merhaba dünya", [(HOST, 5000)]))   # only the other owner
+        self.assertEqual(seq % 16, 2)                             # numbered with this server's index
+
+    def test_repl_yalnizca_sahiplerde_kabul(self):
+        key = key_with_owners(self.owners, 5000, 5001)
+        self.assertEqual(execute(self.nodes[5001], f"REPL 33 {key} kopya"), "OK")
+        self.assertEqual(self.nodes[5001].store.get(key), "kopya")
+        self.assertEqual(execute(self.nodes[5002], f"REPL 33 {key} kopya"), "ERR WRONG_NODE 5000")
+        self.assertEqual(self.nodes[5002].store.count(), 0)
+        self.assertEqual(self.nodes[5001].replicator.calls, [])   # a REPL is never forwarded
+
+    def test_repl_lamport_saatini_ilerletir(self):
+        key = key_with_owners(self.owners, 5000, 5001)
+        execute(self.nodes[5001], f"REPL 1600 {key} kopya")       # seen: clock 100
+        execute(self.nodes[5001], f"SET {key} yeni")
+        seq = self.nodes[5001].replicator.calls[-1][0]
+        self.assertGreater(seq, 1600)
+
+    def test_bicim_hatasi_once(self):
+        node = self.nodes[5000]
+        self.assertEqual(execute(node, "SET " + "x" * 17 + " v"), "ERR KEY")
+        self.assertEqual(execute(node, "REPL abc k1 v"), ERR_UNKNOWN)
+        self.assertEqual(node.replicator.calls, [])
+
+    def test_stats_kopyalar_dahil(self):
+        for i in range(30):
+            key = f"k{i}"
+            port = int(self.owners(key)[0].split(":")[1])
+            execute(self.nodes[port], f"SET {key} v")
+            for other in self.owners(key)[1:]:                   # what REPL would do on the other owner
+                execute(self.nodes[int(other.split(":")[1])], f"REPL 1 {key} v")
+        # every key is counted on both of its owners: STATS shows copies, not distinct keys
+        total = sum(int(execute(n, "STATS").split()[1]) for n in self.nodes.values())
+        self.assertEqual(total, 2 * 30)
+
+
+class TestReplicatedSetSonuclari(unittest.TestCase):
+    """What the server answers depending on the other owner's result (section 3.6)."""
+
+    def setUp(self):
+        self.key = key_with_owners(replicated_node(5000).owners, 5000, 5001)
+
+    def test_full_ve_yeni_key_geri_alinir(self):
+        node = replicated_node(5000, result="full")
+        self.assertEqual(execute(node, f"SET {self.key} v"), ERR_FULL)
+        self.assertIsNone(node.store.get(self.key))               # rolled back: not on one copy only
+        self.assertEqual(node.store.count(), 0)
+
+    def test_full_ama_guncelleme_silinmez(self):
+        node = replicated_node(5000, result="ok")
+        execute(node, f"SET {self.key} eski")                    # the key exists on both owners
+        node.replicator.result = "full"
+        self.assertEqual(execute(node, f"SET {self.key} yeni"), "OK")
+        self.assertEqual(node.store.get(self.key), "yeni")        # an update is never rolled back
+
+    def test_down_ve_skipped_ok(self):
+        for result in ("down", "skipped"):
+            node = replicated_node(5000, result=result)
+            self.assertEqual(execute(node, f"SET {self.key} v"), "OK", result)   # one copy for now
+            self.assertEqual(node.store.get(self.key), "v")
+
+    def test_kendi_deposu_doluysa_repl_yok(self):
+        node = replicated_node(5000)
+        for i in range(MAX_KEYS):
+            node.store.set(f"dolu{i}", "v")
+        self.assertEqual(execute(node, f"SET {self.key} v"), ERR_FULL)
+        self.assertEqual(node.replicator.calls, [])               # nothing written, nothing copied
+
+
+class TestReplicasKomutSatiri(unittest.TestCase):
+    def write_config(self, data=CONFIG3):
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        self.addCleanup(os.remove, path)
+        return path
+
+    def run_server(self, *args):
+        return subprocess.run([sys.executable, "-m", "server.server", *args],
+                              capture_output=True, text=True, timeout=30)
+
+    def test_gecersiz_replicas(self):
+        cfg = self.write_config()
+        for value in ("0", "4"):
+            r = self.run_server("--port", "5000", "--cluster", cfg, "--replicas", value)
+            self.assertEqual(r.returncode, 2, value)
+        r = self.run_server("--port", "5000", "--replicas", "2")  # without --cluster
         self.assertEqual(r.returncode, 2)
 
 

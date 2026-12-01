@@ -10,7 +10,8 @@ import itertools
 import unittest
 
 from common.ring import (
-    DEFAULT_VNODES, HashRing, make_placement, modn_node_for, node_id, stable_hash,
+    DEFAULT_VNODES, MAX_NODES, HashRing, make_owners, make_placement, modn_node_for, node_id,
+    stable_hash,
 )
 
 N3 = ["127.0.0.1:5000", "127.0.0.1:5001", "127.0.0.1:5002"]
@@ -193,6 +194,82 @@ class TestModnUndPlacement(unittest.TestCase):
             make_placement("modn", [])
         with self.assertRaises(ValueError):
             make_placement("ring", [])
+
+
+class TestMakeOwners(unittest.TestCase):
+    """Level 4: make_owners(mode, nodes, n) -> key -> [owner, backup, ...]."""
+
+    def test_max_nodes(self):
+        self.assertEqual(MAX_NODES, 16)            # seq = clock * 16 + node_index
+
+    def test_n1_level3_ile_ayni(self):
+        # n = 1 must give exactly the Level 3 placement, for every key
+        for mode in ("ring", "modn"):
+            for vnodes in (1, 50):
+                place = make_placement(mode, N3, vnodes)
+                owners = make_owners(mode, N3, 1, vnodes)
+                for key in KEYS:
+                    self.assertEqual(owners(key), [place(key)], (mode, vnodes, key))
+
+    def test_ring_n2_iki_farkli_dugum(self):
+        owners = make_owners("ring", N3, 2)
+        ring = HashRing(N3)
+        for key in KEYS[:2000]:
+            pair = owners(key)
+            self.assertEqual(len(set(pair)), 2)
+            self.assertEqual(pair[0], ring.node_for(key))          # the owner comes first
+            self.assertEqual(pair, ring.nodes_for(key, 2))
+
+    def test_modn_ardisik_iki_dugum(self):
+        owners = make_owners("modn", N3, 2)
+        for key in KEYS[:2000]:
+            i = stable_hash(key) % 3
+            self.assertEqual(owners(key), [N3[i], N3[(i + 1) % 3]])  # wraps around at the end
+
+    def test_n_esittir_dugum_sayisi(self):
+        for mode in ("ring", "modn"):
+            owners = make_owners(mode, N3, 3)
+            for key in KEYS[:200]:
+                self.assertEqual(sorted(owners(key)), sorted(N3), mode)
+
+    def test_vnodes_iletilir(self):
+        owners = make_owners("ring", N3, 2, vnodes=1)
+        ring = HashRing(N3, vnodes=1)
+        for key in KEYS[:500]:
+            self.assertEqual(owners(key), ring.nodes_for(key, 2))
+
+    def test_ring_dugum_sirasi_onemsiz(self):
+        base = make_owners("ring", N3, 2)
+        for order in itertools.permutations(N3):
+            owners = make_owners("ring", list(order), 2)
+            for key in KEYS[:300]:
+                self.assertEqual(owners(key), base(key))
+
+    def test_n_iki_iken_her_dugum_yuku_tasir(self):
+        # 3 servers, 2 copies: every server holds roughly 2/3 of the keys
+        owners = make_owners("ring", N3, 2)
+        counts = {n: 0 for n in N3}
+        for key in KEYS:
+            for node in owners(key):
+                counts[node] += 1
+        self.assertEqual(sum(counts.values()), 2 * len(KEYS))
+        for node, count in counts.items():
+            self.assertTrue(0.55 < count / len(KEYS) < 0.80, (node, count))
+
+    def test_hatalar(self):
+        for mode in ("ring", "modn"):
+            for n in (0, -1, 4):                                   # n < 1 or n > len(nodes)
+                with self.subTest(mode=mode, n=n):
+                    with self.assertRaises(ValueError):
+                        make_owners(mode, N3, n)
+            with self.assertRaises(ValueError):
+                make_owners(mode, [], 1)                          # no nodes at all
+        with self.assertRaises(ValueError):
+            make_owners("bilinmeyen", N3, 2)
+        with self.assertRaises(ValueError):
+            make_owners("modn", N3 + [N3[0]], 2)                  # duplicate node
+        with self.assertRaises(ValueError):
+            make_owners("ring", N3 + [N3[0]], 2)
 
 
 if __name__ == "__main__":

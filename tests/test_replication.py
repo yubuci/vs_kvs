@@ -227,5 +227,77 @@ class TestReplicator(unittest.TestCase):
         self.assertEqual(r.status(), {b.addr: "alive"})
 
 
+
+class TestReplicatorTargets(unittest.TestCase):
+    """Level 4: replicate(..., targets=[...]) sends only to the targets and reports a result per target."""
+
+    def backup(self, response="OK"):
+        b = FakeBackup(response)
+        self.addCleanup(b.close)
+        return b
+
+    def replicator(self, peers):
+        r = Replicator(peers)
+        self.addCleanup(r.close)
+        return r
+
+    def test_yalnizca_hedefe_gider(self):
+        b1, b2 = self.backup(), self.backup()
+        r = self.replicator([b1.addr, b2.addr])
+        result = r.replicate(5, "k1", "v", targets=[b2.addr])
+        self.assertEqual(result, {b2.addr: "ok"})
+        self.assertEqual(b1.received(), [])                     # not a target: nothing at all
+        self.assertEqual(b2.received(), ["REPL 5 k1 v"])
+
+    def test_targets_none_herkese_gider_ve_sonuc_doner(self):
+        b1, b2 = self.backup(), self.backup()
+        r = self.replicator([b1.addr, b2.addr])
+        self.assertEqual(r.replicate(1, "k1", "v"), {b1.addr: "ok", b2.addr: "ok"})
+
+    def test_full_hedef_behind_olmaz(self):
+        # Level 4: the caller rolls the write back, so the copies stay equal; the peer stays alive
+        b = self.backup(response="ERR FULL")
+        r = self.replicator([b.addr])
+        self.assertEqual(r.replicate(1, "k1", "v", targets=[b.addr]), {b.addr: "full"})
+        self.assertEqual(r.status(), {b.addr: "alive"})
+        b.response = "OK"
+        self.assertEqual(r.replicate(2, "k2", "v", targets=[b.addr]), {b.addr: "ok"})
+
+    def test_full_level2_modunda_behind_olur(self):
+        # Level 2 (targets=None): unchanged, a full backup has diverged
+        b = self.backup(response="ERR FULL")
+        r = self.replicator([b.addr])
+        self.assertEqual(r.replicate(1, "k1", "v"), {b.addr: "full"})
+        self.assertEqual(r.status(), {b.addr: "behind"})
+
+    def test_down_ve_skipped(self):
+        dead = (HOST, closed_port())
+        r = self.replicator([dead])
+        self.assertEqual(r.replicate(1, "k1", "v", targets=[dead]), {dead: "down"})
+        self.assertEqual(r.status(), {dead: "behind"})
+        t0 = time.perf_counter()
+        self.assertEqual(r.replicate(2, "k2", "v", targets=[dead]), {dead: "skipped"})
+        self.assertLess(time.perf_counter() - t0, 0.2)          # not even tried
+
+    def test_beklenmeyen_cevap_down(self):
+        b = self.backup(response="ERR WRONG_NODE 5000")
+        r = self.replicator([b.addr])
+        self.assertEqual(r.replicate(1, "k1", "v", targets=[b.addr]), {b.addr: "down"})
+        self.assertEqual(r.status(), {b.addr: "behind"})
+
+    def test_bilinmeyen_hedef_istisna_firlatmaz(self):
+        b = self.backup()
+        r = self.replicator([b.addr])
+        unknown = (HOST, 1)
+        self.assertEqual(r.replicate(1, "k1", "v", targets=[unknown]), {unknown: "down"})
+        self.assertEqual(b.received(), [])
+
+    def test_bos_hedef_listesi(self):
+        b = self.backup()
+        r = self.replicator([b.addr])
+        self.assertEqual(r.replicate(1, "k1", "v", targets=[]), {})
+        self.assertEqual(b.received(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
