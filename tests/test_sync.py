@@ -15,7 +15,7 @@ import unittest
 
 from common.protocol import ENCODING, MAX_KEYS, MAX_VALUE_LEN, encode_line, parse_line, read_line
 from server.store import Store
-from server.sync import pull_sync, serve_sync
+from server.sync import pull_sync, recover_from_peers, serve_sync
 
 HOST = "127.0.0.1"
 BACKUP_PORT = 5999      # pull_sync'e verilen "benim portum"; gerçekte dinlenmez, yalnızca SYNC satırına yazılır
@@ -92,13 +92,13 @@ class TinyServer:
         self.sock.close()
 
 
-def primary_handler(store, replicator):
+def primary_handler(store, replicator, want=None):
     """Gerçek akışın aynısı: SYNC satırını oku, ayrıştır, serve_sync'i çağır."""
     def handler(conn, addr):
         reader = conn.makefile("r", encoding=ENCODING, newline="\n")
         req = parse_line(read_line(reader))
         assert req.ok and req.cmd == "SYNC", req
-        serve_sync(conn, store, replicator, addr[0], req.port)
+        serve_sync(conn, store, replicator, addr[0], req.port, want=want)
     return handler
 
 
@@ -284,6 +284,141 @@ class TestPullSyncHatalar(SyncTestBase):
         srv = self.start(scripted_handler(["ENTRY 5 yeni x", "END"]))
         self.assertEqual(pull_sync(HOST, srv.port, BACKUP_PORT, backup), 0)
         self.assertIsNone(backup.get("yeni"))
+
+
+def store_with(entries):
+    """[(key, value, seq), ...] içeren bir Store (eşin deposu)."""
+    s = Store()
+    for key, value, seq in entries:
+        s.apply_replicated(key, value, seq)
+    return s
+
+
+class TestServeSyncWant(SyncTestBase):
+    """Level 4: serve_sync yalnızca isteyen sunucunun key'lerini gönderir."""
+
+    def test_want_yalnizca_secilenleri_gonderir(self):
+        peer = store_with([("a1", "x", 1), ("b1", "y", 2), ("a2", "z", 3)])
+        srv = self.start(primary_handler(peer, None, want=lambda key: key.startswith("a")))
+        mine = Store()
+        self.assertEqual(pull_sync(HOST, srv.port, BACKUP_PORT, mine), 2)   # END geldi, 2 kayıt
+        self.assertEqual(mine.get("a1"), "x")
+        self.assertEqual(mine.get("a2"), "z")
+        self.assertIsNone(mine.get("b1"))
+        self.assertEqual(mine.count(), 2)
+
+    def test_want_hicbirini_secmezse_yalnizca_end(self):
+        peer = store_with([("a", "x", 1)])
+        srv = self.start(primary_handler(peer, None, want=lambda key: False))
+        mine = Store()
+        self.assertEqual(pull_sync(HOST, srv.port, BACKUP_PORT, mine), 0)
+        self.assertEqual(mine.count(), 0)
+
+    def test_want_once_mark_alive_sonra_snapshot(self):
+        # Süzgeç sıra kuralını bozmamalı
+        events = []
+        peer = SpyStore(events)
+        rep = FakeReplicator([(HOST, BACKUP_PORT)], events)
+        srv = self.start(primary_handler(peer, rep, want=lambda key: True))
+        pull_sync(HOST, srv.port, BACKUP_PORT, Store())
+        self.assertEqual(events, ["mark_alive", "snapshot"])
+
+    def test_want_donus_degeri_gonderilen_sayi(self):
+        peer = store_with([(f"k{i}", "v", i + 1) for i in range(10)])
+        rep = FakeReplicator([])
+        conn_a, conn_b = socket.socketpair()
+        try:
+            sent = serve_sync(conn_a, peer, rep, HOST, BACKUP_PORT, want=lambda key: key in ("k1", "k7"))
+        finally:
+            conn_a.close()
+            conn_b.close()
+        self.assertEqual(sent, 2)
+
+
+class TestRecoverFromPeers(SyncTestBase):
+    """Level 4: yeniden başlayan sunucu, diğer bütün sunuculardan toparlanır."""
+
+    def peer(self, entries, want=None):
+        srv = self.start(primary_handler(store_with(entries), None, want=want))
+        return (HOST, srv.port)
+
+    def test_iki_esten_birlesir(self):
+        p1 = self.peer([("a", "1", 1), ("b", "2", 2)])
+        p2 = self.peer([("c", "3", 1)])
+        mine = Store()
+        result = recover_from_peers([p1, p2], BACKUP_PORT, mine)
+        self.assertEqual(result, {p1: 2, p2: 1})
+        self.assertEqual({k: mine.get(k) for k in "abc"}, {"a": "1", "b": "2", "c": "3"})
+
+    def test_ayni_key_buyuk_seq_kazanir(self):
+        # Aynı key iki eşte farklı değerle: hangi eş önce cevap verirse versin daha yeni olan kalır
+        for old_first in (True, False):
+            with self.subTest(old_first=old_first):
+                eski = [("k", "eski", 17)]
+                yeni = [("k", "yeni", 34)]
+                peers = [self.peer(eski), self.peer(yeni)] if old_first else [self.peer(yeni), self.peer(eski)]
+                mine = Store()
+                recover_from_peers(peers, BACKUP_PORT, mine)
+                self.assertEqual(mine.get("k"), "yeni")
+                self.assertEqual(mine.count(), 1)
+
+    def test_kapali_es_atlanir(self):
+        p1 = self.peer([("a", "1", 1)])
+        dead = (HOST, free_port())
+        mine = Store()
+        result = recover_from_peers([dead, p1], BACKUP_PORT, mine, timeout=1.0)
+        self.assertIsNone(result[dead])           # ulaşılamadı: None (0 değil)
+        self.assertEqual(result[p1], 1)
+        self.assertEqual(mine.get("a"), "1")
+
+    def test_bos_es_sifir_kapali_es_none(self):
+        # "Bana ait key yoktu" (0) ile "eş kapalıydı" (None) ayrılabilmeli
+        empty = self.peer([])
+        dead = (HOST, free_port())
+        result = recover_from_peers([empty, dead], BACKUP_PORT, Store(), timeout=1.0)
+        self.assertEqual(result[empty], 0)
+        self.assertIsNone(result[dead])
+
+    def test_hepsi_kapali_istisna_yok(self):
+        dead = [(HOST, free_port()), (HOST, free_port())]
+        mine = Store()
+        result = recover_from_peers(dead, BACKUP_PORT, mine, timeout=1.0)
+        self.assertEqual(result, {dead[0]: None, dead[1]: None})
+        self.assertEqual(mine.count(), 0)
+
+    def test_es_listesi_bos(self):
+        # Tek sunuculu küme: sorulacak kimse yok
+        self.assertEqual(recover_from_peers([], BACKUP_PORT, Store()), {})
+
+    def test_esler_paralel_sorulur(self):
+        # İki yavaş eş (her biri 0.5 sn bekleyip cevap verir): sırayla sorulsa ~1 sn,
+        # paralel sorulunca ~0.5 sn sürer. Windows'ta kapalı eş başına ~2 sn kazandıran şey bu.
+        def slow(entries):
+            store = store_with(entries)
+            inner = primary_handler(store, None)
+            def handler(conn, addr):
+                time.sleep(0.5)
+                inner(conn, addr)
+            srv = self.start(handler)
+            return (HOST, srv.port)
+        peers = [slow([("a", "1", 1)]), slow([("b", "2", 1)])]
+        t0 = time.monotonic()
+        result = recover_from_peers(peers, BACKUP_PORT, Store())
+        elapsed = time.monotonic() - t0
+        self.assertEqual(sorted(result.values()), [1, 1])
+        self.assertLess(elapsed, 0.9)
+
+    def test_esin_bildigi_port_bizim_portumuz(self):
+        # Her eş, isteyeni SYNC satırındaki porttan tanır (want bunu kullanacak)
+        seen = []
+        def handler(conn, addr):
+            reader = conn.makefile("r", encoding=ENCODING, newline="\n")
+            req = parse_line(read_line(reader))
+            seen.append(req.port)
+            conn.sendall(encode_line("END"))
+        srv = self.start(handler)
+        recover_from_peers([(HOST, srv.port)], 5123, Store())
+        self.assertEqual(seen, [5123])
 
 
 if __name__ == "__main__":
