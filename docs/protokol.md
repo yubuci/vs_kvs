@@ -4,7 +4,7 @@
 > Paralel çalışmanın tek şartı bu belgedir: client'ı yazan ile sunucuyu yazan kişi birbirini beklemeden, yalnızca buna bakarak çalışabilmelidir.
 > Değişiklikler yalnızca Pull Request ile ve üç kişinin onayıyla yapılır. Her değişiklik en alttaki **Değişiklik geçmişi** bölümüne yazılır.
 
-**Sürüm:** 1.2 (26.11.2026)
+**Sürüm:** 1.3 (01.12.2026)
 
 ---
 
@@ -143,7 +143,8 @@ python -m client.client --servers servers.json GET k1
 | `ERR FULL` | Sunucuda 256 key var ve gelen key yeni | 1 |
 | `ERR UNKNOWN` | Bilinmeyen komut, boş satır ya da beklenmeyen sunucu hatası | 1 |
 | `ERR NOT_PRIMARY <port>` | Backup'a client'tan `SET` geldi; `<port>` primary'nin portu | 2 |
-| `ERR UNAVAILABLE` | Kopya sunucuya ulaşılamadı ya da kopya dolu; yazma geri alındı | 4 |
+| `ERR WRONG_NODE <port>` | Sunucu key'in sahiplerinden biri değil; `<port>` key'in ilk sahibinin portu | 3 |
+| `ERR SYNCING` | Sunucu yeniden başladı ve diğer sunuculardan veri çekiyor; client diğer kopyaya gider | 4 |
 
 ---
 
@@ -204,11 +205,13 @@ python -m client.client --servers servers.json GET k1
 
 ### 5.4 Yazma kuralı (Seviye 4, N=2)
 
-1. Koordinatör, kilit altında key'i doğrular ve yer ayırır (rezervasyon: kayıt sayısı + bekleyen rezervasyonlar ≤ 256).
-2. Kilidi bırakır ve kopya sunucuya `REPL` gönderir.
-3. Kopya `OK` derse koordinatör kilit altında yazar ve client'a `OK` döner.
-4. Kopya `ERR FULL` derse ya da ulaşılamazsa koordinatör rezervasyonu iptal eder ve client'a `ERR UNAVAILABLE` döner.
-5. Kopya, ring'de koordinatörden sonra gelen ilk **farklı** fiziksel sunucudur.
+Ayrıntılar en alttaki **Sürüm 1.3** bölümünde. Kısaca: key'in iki sahibinden (ring'de saat yönündeki
+ilk iki farklı sunucu) **herhangi biri** yazmayı kabul eder, diğer sahibe senkron `REPL` gönderir ve
+ancak ondan sonra `OK` döner. Diğer sahip yeni bir key için `ERR FULL` derse yazma geri alınır ve
+client `ERR FULL` alır; diğer sahip kapalıysa key şimdilik tek kopyadır.
+
+> 26.11 tarihli eski taslak (rezervasyon + `ERR UNAVAILABLE`) uygulanmadı; 14.11 planındaki
+> Level 4 kararlarıyla değiştirildi (sürüm 1.3).
 
 ---
 
@@ -229,6 +232,7 @@ python -m client.client --servers servers.json GET k1
 | 13.11.2026 | 1.0 | İlk sürüm | |
 | 18.11.2026 | 1.1 | `SYNC <port>` (argümansız `SYNC` artık geçersiz); `REPL`/`ENTRY`/`END` ayrıştırma kuralları; `seq` ve `port` yalnızca ASCII rakam, ≥ 1, `port` ≤ 65535; `REPL` kontrol sırası (komut, seq, key, value); satır uzunluğu hesabı (4122/4123); `ERR NOT_PRIMARY <port>` biçimi; client `--servers` yönlendirme kuralları | Öğrenci2 |
 | 26.11.2026 | 1.2 | `ERR WRONG_NODE <port>`; sharding kuralları (her key yalnızca sahibinde, yerleştirme `common/ring.py` içindeki `make_placement`, düğüm kimliği `host:port`); sunucu `--cluster` / `--placement` / `--vnodes` | Öğrenci2 |
+| 01.12.2026 | 1.3 | `ERR SYNCING`; her key iki sahipte (`make_owners`, `replicas`), iki sahip de yazma kabul eder; `seq` artık Lamport saati (`saat × 16 + sunucu sırası`); WRONG_NODE/REPL/SYNC'te sahiplik "sahiplerden biri" demek; yapılandırmada `replicas` alanı ve en fazla 16 sunucu; client failover kuralları; taslaktaki `ERR UNAVAILABLE` kaldırıldı (hiç uygulanmadı) | Öğrenci2 |
 
 
 ## Sürüm 1.2 (Level 3): sharding
@@ -306,3 +310,104 @@ python -m client.client --cluster servers_level3.json --placement modn GET k1
 
 `--cluster`, `--port` ve `--servers` ile birlikte kullanılamaz. `--placement` yalnızca `--cluster` ile
 kullanılır ve dosyadaki değeri geçersiz kılar.
+
+## Sürüm 1.3 (Level 4): sharding + replikasyon (N = 2)
+
+Level 3'te her key yalnızca bir sunucudaydı; o sunucu kapanınca key'lerinin yaklaşık üçte biri
+okunamıyordu. Level 4'te her key ring'de saat yönündeki **ilk iki farklı sunucuda** durur
+(`common/ring.py` içindeki `make_owners(mode, nodes, 2, vnodes)`). Birincisi **sahip**, ikincisi
+**yedek**tir. Bir sunucu kapanınca her key'in en az bir kopyası ayakta kalır.
+
+### Yeni cevap
+
+| Cevap | Ne zaman | Seviye |
+|---|---|---|
+| `ERR SYNCING` | Sunucu yeniden başladı ve diğer sunuculardan veri çekiyor (`SYNC`). Client'ın `SET` ve `GET` isteklerine bu cevabı verir; `REPL` ve `STATS` normal işlenir. Argümanı yoktur. | 4 |
+
+Neden gerekli: depo bellektedir, yeniden başlayan sunucu boştur. Toparlanma bitmeden gelen bir
+`GET`'e `NOT_FOUND` demek yanlış olurdu (key var, yalnızca henüz gelmedi). `ERR SYNCING` client'a
+"bana sorma, diğer kopyaya git" der.
+
+### Değişen anlamlar (biçimler aynı)
+
+| Mesaj | Level 4'teki anlamı |
+|---|---|
+| `ERR WRONG_NODE <port>` | Sunucu key'in sahiplerinden **biri değilse** döner. `<port>` key'in ilk sahibinin portudur. |
+| `REPL <seq> <key> <value>` | Gönderen, key'in **diğer** sahibidir. Alan sunucu key'in sahiplerinden biri değilse `ERR WRONG_NODE`. |
+| `SYNC <port>` | **Her** sunucu cevap verir ve yalnızca isteyen sunucunun sahibi olduğu key'leri gönderir. |
+| `STATS` | Değişmedi: her sunucu kendi kayıt sayısını döndürür, **kopyalar dahil**. |
+
+### Kurallar
+
+1. **Kim yazma kabul eder:** key'in iki sahibinden herhangi biri. Kabul eden sunucu diğer sahibe
+   senkron `REPL` gönderir; client'a `OK` ancak ondan sonra döner.
+2. **Kapasite:** yeni bir key için diğer sahip `ERR FULL` dönerse yazma geri alınır ve client
+   `ERR FULL` alır. Böylece kabul edilen her key iki kopyadadır. Diğer sahip kapalıysa (`down`)
+   key şimdilik tek kopyadır; diğer sahip geri gelince `SYNC` ile tamamlanır.
+3. **Hangi yazma daha yeni (`seq`):** iki sunucu da yazma kabul edebildiği için `seq` artık bir
+   **Lamport saati**dir: `seq = saat × 16 + sunucu_sırası` (sunucu sırası: dosyadaki sırası, 0..15).
+   Gelen her `REPL`/`ENTRY` yerel saati `max(saat, seq // 16)` yapar. İki sunucu hiçbir zaman aynı
+   `seq`'i üretmez; büyük `seq` kazanır.
+4. **Yeniden başlayan sunucu:** önce bağlantı kabul etmeye başlar (durum `SYNCING`), sonra diğer
+   **bütün** sunuculardan `SYNC` çeker, sonra hazır olur.
+5. **Sınır:** `replicas = 1` ise her şey Level 3 gibidir (bit bit aynı). En fazla 16 sunucu
+   (`seq` biçimi yüzünden).
+
+### Client kuralları (`ShardedClient`, `replicas` ≥ 2)
+
+1. `SET` ve `GET`, key'in sahipleri **sırayla** denenir: önce sahip, sonra yedek.
+2. Sıradaki kopyaya geçme sebepleri: bağlanılamadı, bağlantı koptu, zaman aşımı, ya da `ERR SYNCING`.
+3. Başka **her** cevap (`OK`, `VALUE`, `NOT_FOUND`, `ERR FULL`, `ERR KEY` ...) olduğu gibi döndürülür;
+   diğer kopyaya sorulmaz. Bunlar sunucunun o key için gerçek cevabıdır.
+4. `ERR WRONG_NODE` → aynı host, o port, **bir kez** (Level 3 kuralı). İkinci WRONG_NODE bir
+   yapılandırma hatasıdır (`KVRoutingError`): failover bunu gizlemez, diğer kopya denenmez.
+5. Hiçbir kopya cevap vermezse `KVError`; mesajda denenen bütün adresler ve sebepleri yazar.
+6. Failover kararı her komut için yeniden verilir: sahip geri gelince bir sonraki komut yine ona gider.
+7. Okuma tek kopyadan yapılır (R = 1): yedek geride kaldıysa eski değer okunabilir. Bilinçli bir
+   tercih (CAP: erişilebilirlik); raporda bilinen sınırlar arasında.
+
+Örnek (sahip 5000 kapalı):
+```
+client -> 127.0.0.1:5000:  GET k1          (bağlantı reddedildi)
+client -> 127.0.0.1:5001:  GET k1
+5001   -> client:          VALUE merhaba
+```
+
+Örnek (sahip 5000 yeni açıldı, toparlanıyor):
+```
+client -> 127.0.0.1:5000:  GET k1
+5000   -> client:          ERR SYNCING
+client -> 127.0.0.1:5001:  GET k1
+5001   -> client:          VALUE merhaba
+```
+
+### Yapılandırma dosyası: `servers_level4.json`
+
+```json
+{
+  "placement": "ring",
+  "vnodes": 50,
+  "replicas": 2,
+  "servers": [
+    {"host": "127.0.0.1", "port": 5000},
+    {"host": "127.0.0.1", "port": 5001},
+    {"host": "127.0.0.1", "port": 5002}
+  ]
+}
+```
+
+- `replicas`: key başına kopya sayısı, tam sayı, 1 ile sunucu sayısı arasında (`true`/`false` geçersiz).
+  Yoksa 1, yani `servers_level3.json` değişmeden Level 3 dosyası olarak kalır.
+- En fazla 16 sunucu (her sharding dosyası için).
+- Diğer alanlar sürüm 1.2'deki gibi. Client'ta `--replicas` seçeneği **yoktur**: kopya sayısı yalnızca
+  dosyadan okunur, çünkü client ve sunucuların paylaştığı tek şey dosyadır.
+
+### Komut satırı
+
+```
+python -m server.server --port 5000 --cluster servers_level4.json [--replicas 2]
+python -m client.client --cluster servers_level4.json SET k1 merhaba
+python -m client.client --cluster servers_level4.json            # shell; STATS: toplam (kopyalar dahil) + sunucu başına
+```
+
+Sunucudaki `--replicas`, dosyadakini geçersiz kılar (yalnızca ölçüm betikleri için).

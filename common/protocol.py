@@ -5,9 +5,10 @@ Bu modül ağdan ve thread'lerden tamamen bağımsızdır (saf fonksiyonlar).
 Sunucu, client ve testler aynı kuralları buradan kullanır; böylece bir kural
 değişirse (ör. hoca "4080 bayt" derse) yalnızca bu dosya değişir.
 
-Kurallar için bkz. docs/protokol.md (sürüm 1.1).
+Kurallar için bkz. docs/protokol.md (sürüm 1.3).
 Sürüm 1.1 (Level 2): REPL, SYNC <port>, ENTRY/END ve ERR NOT_PRIMARY eklendi.
 Sürüm 1.2 (Level 3): ERR WRONG_NODE <port> eklendi (sharding).
+Sürüm 1.3 (Level 4): ERR SYNCING eklendi (replikasyonlu sharding, yeniden başlayan sunucu).
 """
 
 from __future__ import annotations
@@ -48,6 +49,11 @@ ERR_FULL = "ERR FULL"
 ERR_UNKNOWN = "ERR UNKNOWN"
 ERR_NOT_PRIMARY = "ERR NOT_PRIMARY"   # Level 2: "ERR NOT_PRIMARY <port>" olarak gönderilir
 ERR_WRONG_NODE = "ERR WRONG_NODE"     # Level 3: "ERR WRONG_NODE <port>" olarak gönderilir
+# Level 4: yeniden başlayan sunucu diğer sunuculardan veri çekerken (SYNC) client'ın SET/GET'ine
+# bu cevabı verir. Argümanı YOKTUR (tam olarak bu metin): client key'in diğer kopyasına gider.
+# Neden gerekli? Sunucu boş başlar; toparlanma bitmeden bir GET'e NOT_FOUND dönseydi bu bir
+# yalan olurdu (key aslında var, yalnızca henüz gelmedi).
+ERR_SYNCING = "ERR SYNCING"
 
 
 class LineTooLongError(Exception):

@@ -8,6 +8,8 @@ Dört mod:
     Küme (L2):  python -m client.client --servers servers.json SET k1 merhaba
     Shard (L3): python -m client.client --cluster servers_level3.json SET k1 merhaba
                 python -m client.client --cluster servers_level3.json --placement modn GET k1
+    Shard (L4): python -m client.client --cluster servers_level4.json SET k1 merhaba
+                ("replicas": 2 dosyada: key'in iki kopyası var, sahibi kapalıysa yedeğe gidilir)
 
 Client satırı olduğu gibi sunucuya gönderir; doğrulamada son söz sunucunundur.
 Küme modunda yalnızca "komut SET mi?" sorusuna bakılır (yönlendirme için).
@@ -19,10 +21,31 @@ import sys
 
 from common.config import VALID_PLACEMENTS, ConfigError, load_servers, load_shard_config, primary_of
 from common.protocol import (
-    CMD_GET, CMD_SET, CMD_STATS, ENCODING, RESP_STATS, encode_line, format_stats,
+    CMD_GET, CMD_SET, CMD_STATS, ENCODING, ERR_SYNCING, RESP_STATS, encode_line, format_stats,
     parse_not_primary, parse_wrong_node, read_line,
 )
-from common.ring import DEFAULT_VNODES, make_placement, node_id
+from common.ring import DEFAULT_VNODES, node_id
+
+try:
+    from common.ring import make_owners
+except ImportError:
+    # TODO(Level 4): TEMPORARY stand-in, a copy of Öğrenci1's make_owners (level4-server branch,
+    # plan 3.2) so the client can be written and tested before that branch is merged.
+    # Delete this whole except block (keep only the import) once level4-server is in main.
+    from common.ring import HashRing, stable_hash
+
+    def make_owners(mode, nodes, n, vnodes=DEFAULT_VNODES):
+        nodes = list(nodes)
+        if n < 1 or n > len(nodes):
+            raise ValueError(f"n must be between 1 and the number of nodes ({len(nodes)}), got {n}")
+        if mode == "ring":
+            ring = HashRing(nodes, vnodes)
+            return lambda key: ring.nodes_for(key, n)
+        if mode == "modn":
+            if len(set(nodes)) != len(nodes):
+                raise ValueError("duplicate node in the list")
+            return lambda key: [nodes[(stable_hash(key) + k) % len(nodes)] for k in range(n)]
+        raise ValueError(f"unknown placement mode: {mode!r}")
 
 TIMEOUT = 3.0   # saniye; bağlanma ve cevap bekleme için (docs/protokol.md)
 
@@ -238,28 +261,44 @@ class ClusterClient:
         raise KVError("Hiçbir sunucuya ulaşılamıyor: " + self._format_addresses(self._addresses))
 
 
+class KVRoutingError(KVError):
+    """The servers disagree about who holds a key (two ERR WRONG_NODE in a row).
+
+    This is a CONFIGURATION bug (servers and client use different files, i.e. different rings),
+    not a dead server. Failover must NOT hide it: trying the next copy would only make the
+    wrong config harder to notice. So ShardedClient raises this at once, even with replicas >= 2.
+    A subclass of KVError: `except KVError` code (run_once, the shell) keeps working.
+    """
+
+
 class ShardedClient:
-    """Level 3: sends every command to the server that OWNS the key.
+    """Level 3/4: sends every command to a server that HOLDS the key.
 
     Rules:
-      SET / GET <key>      -> the owner, chosen by make_placement(...)(key)
-      ERR WRONG_NODE <port>-> the same host, that port; the command is repeated ONCE
-      STATS                -> asked from EVERY server; the answer is "STATS <total>"
+      SET / GET <key>      -> the key's copy holders, from make_owners(...)(key) = [owner, backup, ...]
+                              replicas = 1 (Level 3): only the owner; if it is down -> KVError (no failover)
+                              replicas >= 2 (Level 4): tried IN ORDER; the next one is tried when a holder
+                                is unreachable, times out or answers ERR SYNCING (it is still recovering)
+      ERR WRONG_NODE <port>-> the same host, that port; the command is repeated ONCE (Level 3 rule)
+      STATS                -> asked from EVERY server; the answer is "STATS <total>" (copies included,
+                              so with replicas = 2 the number of different keys is about total / 2)
       anything else        -> the FIRST server in the list (no key, nothing to route by:
                               the server's own validation gives the ERR answer)
 
-    Placement is decided here, in the client (like Level 2's routing). A server that does not
-    own a key answers WRONG_NODE, so a client with an old or different config is corrected
-    instead of silently writing to the wrong place.
+    Placement and failover are decided here, in the client (like Level 2's routing). The servers
+    never forward requests to each other; that keeps them simple (plan 3.1).
 
-    There is NO failover: if the owner is down, the command fails with KVError. That is the
-    known limit of Level 3 (the reason for Level 4's replication).
+    What does NOT cause failover: any normal answer, including ERR FULL, ERR KEY or NOT_FOUND.
+    Those are the server's real answer for that key; asking the other copy would hide it.
+
+    Known limit (plan 11): if the owner applied a SET but its answer timed out, the SET is sent to
+    the backup again. The value is the same, only the seq advances twice: harmless.
 
     The routing code never validates keys or values: the last word belongs to the server.
     Like KVClient, this class is NOT thread-safe.
     """
 
-    def __init__(self, servers, placement="ring", vnodes=DEFAULT_VNODES, timeout=TIMEOUT):
+    def __init__(self, servers, placement="ring", vnodes=DEFAULT_VNODES, replicas=1, timeout=TIMEOUT):
         # servers: the "servers" list of load_shard_config(); the ORDER is kept.
         # node_id() is the only place that spells a node ("127.0.0.1:5000"): ring and client agree.
         self._addresses = {}                              # node id -> (host, port), in config order
@@ -267,15 +306,20 @@ class ShardedClient:
             self._addresses[node_id(server["host"], server["port"])] = (server["host"], server["port"])
         if len(self._addresses) != len(servers):
             raise ValueError("the same server is listed twice")
-        # An empty list, an unknown mode or bad vnodes make make_placement raise ValueError
-        self._place = make_placement(placement, list(self._addresses), vnodes)
+        # make_owners raises ValueError for: no servers, an unknown mode, bad vnodes,
+        # replicas < 1 or replicas > number of servers. With replicas = 1 its first element is
+        # exactly make_placement(...)(key), so Level 3 routing is unchanged (ring.py contract).
+        self._owners = make_owners(placement, list(self._addresses), replicas, vnodes)
         self._placement = placement
+        self._replicas = replicas
         self._timeout = timeout
         self._clients = {}                                # (host, port) -> KVClient, opened lazily
+        self._last_server = None                          # node id that gave the last answer
 
     def describe(self):
-        """Short name for the user: 'N sunucu, ring (host:port, ...)'."""
-        return f"{len(self._addresses)} sunucu, {self._placement} ({', '.join(self._addresses)})"
+        """Short name for the user: 'N sunucu, ring, 2 kopya (host:port, ...)'."""
+        copies = f", {self._replicas} kopya" if self._replicas > 1 else ""
+        return f"{len(self._addresses)} sunucu, {self._placement}{copies} ({', '.join(self._addresses)})"
 
     def connect(self):
         """Check that at least one server is reachable (the early check when the shell opens)."""
@@ -289,19 +333,36 @@ class ShardedClient:
 
     def send_command(self, line):
         """Route the command and return the answer line; raise KVError if it cannot be done."""
+        self._last_server = None          # reset first: after a failed command there is no "last server"
         parts = line.split(" ", 2)                        # same split as common.protocol.parse_line
         cmd = parts[0].upper()
 
         if cmd == CMD_STATS and len(parts) == 1:
-            return self._total_stats()
+            return self._total_stats()                    # every server answered: no single last_server
 
         if cmd in (CMD_SET, CMD_GET) and len(parts) >= 2 and parts[1]:
-            owner = self._addresses[self._place(parts[1])]
-            return self._send_to_owner(owner, line)
+            holders = [self._addresses[nid] for nid in self._owners(parts[1])]
+            if len(holders) == 1:
+                response, answered_by = self._send_to_owner(holders[0], line)    # Level 3: no failover
+            else:
+                response, answered_by = self._send_with_failover(holders, line)  # Level 4
+            self._last_server = node_id(*answered_by)
+            return response
 
         # No key to route by (or a command that is not routed): any server gives the right ERR
         first = next(iter(self._addresses.values()))
-        return self._ask(first, line)
+        response = self._ask(first, line)
+        self._last_server = node_id(*first)
+        return response
+
+    def last_server(self):
+        """Node id ("127.0.0.1:5001") of the server that answered the last command, or None.
+
+        None before the first command, after STATS (all servers answered) and after a command
+        that failed. The Level 4 demo and the latency measurement use this to show WHO answered:
+        the owner normally, the backup when the owner is down.
+        """
+        return self._last_server
 
     def stats_per_server(self):
         """{"127.0.0.1:5000": 87, ...} in config order; None for a server with no usable answer."""
@@ -334,18 +395,26 @@ class ShardedClient:
     def _ask(self, addr, line):
         return self._client_for(addr).send_command(line)
 
-    def _send_to_owner(self, owner, line):
+    def _send_to_owner(self, owner, line, unreachable_note=" (failover yok)"):
+        """Ask ONE copy holder, following ERR WRONG_NODE once. Returns (answer, address that answered).
+
+        Raises KVError if the holder (or the redirect target) cannot be reached, and KVRoutingError
+        if the redirect target ALSO answers WRONG_NODE (no loop: two servers that point at each
+        other would bounce the command forever).
+        unreachable_note ends the "cannot reach" message: Level 3 says there is no failover;
+        the failover path passes "" because it will try the next copy anyway.
+        """
         try:
             response = self._ask(owner, line)
         except KVError as e:
-            raise KVError(f"Key'in sahibi {node_id(*owner)} sunucusuna ulaşılamıyor "
-                          f"(failover yok): {e}") from e
+            raise KVError(f"Key'in sahibi {node_id(*owner)} sunucusuna ulaşılamıyor"
+                          f"{unreachable_note}: {e}") from e
 
         port = parse_wrong_node(response)
         if port is None:
-            return response                               # the normal case: no redirect
+            return response, owner                        # the normal case: no redirect
 
-        # The server says another port owns the key: ask THAT one, exactly once.
+        # The server says another port holds the key: ask THAT one, exactly once.
         redirect = (owner[0], port)
         try:
             response = self._ask(redirect, line)
@@ -353,11 +422,37 @@ class ShardedClient:
             raise KVError(f"{node_id(*owner)} key'in {node_id(*redirect)} sunucusunda "
                           f"olduğunu söyledi ama oraya ulaşılamıyor: {e}") from e
         if parse_wrong_node(response) is not None:
-            # No loop: two servers that point at each other would bounce the command forever.
             # It also means the servers and this client use DIFFERENT configs (a different ring).
-            raise KVError(f"Sunucular key'in sahibi konusunda anlaşamıyor ({node_id(*owner)} ve "
-                          f"{node_id(*redirect)} birbirini gösteriyor): yapılandırma dosyaları farklı olabilir")
-        return response
+            raise KVRoutingError(f"Sunucular key'in sahibi konusunda anlaşamıyor ({node_id(*owner)} ve "
+                                 f"{node_id(*redirect)} birbirini gösteriyor): yapılandırma dosyaları "
+                                 f"farklı olabilir")
+        return response, redirect
+
+    def _send_with_failover(self, holders, line):
+        """Level 4: try the copy holders in order (owner first); return the first real answer.
+
+        Reasons to move on to the next holder:
+          - KVError (connection refused, connection dropped, timeout): the server is down or hung
+          - ERR SYNCING: the server restarted and is still pulling its data; its answer would be
+            wrong (an empty store says NOT_FOUND), so the other copy must answer
+        Every other answer is returned as it is. KVRoutingError is NOT a reason to move on
+        (see KVRoutingError). If no holder answers, KVError names every address that was tried.
+        """
+        failures = []
+        for addr in holders:
+            try:
+                response, answered_by = self._send_to_owner(addr, line, unreachable_note="")
+            except KVRoutingError:
+                raise                                     # a config bug, not a dead server
+            except KVError as e:
+                failures.append(str(e))
+                continue
+            if response == ERR_SYNCING:
+                failures.append(f"{node_id(*answered_by)} toparlanıyor ({ERR_SYNCING})")
+                continue
+            return response, answered_by
+        raise KVError(f"Key'in hiçbir kopyası cevap vermedi ({len(holders)} kopya denendi): "
+                      + " | ".join(failures))
 
     @staticmethod
     def _parse_stats(response):
@@ -436,9 +531,11 @@ def build_client(args):
     """Create the client the command line asks for. Raises ConfigError for a bad config file."""
     if args.cluster:
         config = load_shard_config(args.cluster)
-        # --placement overrides the file (the measurement scripts compare both modes)
+        # --placement overrides the file (the measurement scripts compare both modes).
+        # replicas comes ONLY from the file (plan 3.7): client and servers must agree on it, and
+        # the file is the one thing they share. A client-side --replicas could only disagree.
         return ShardedClient(config["servers"], placement=args.placement or config["placement"],
-                             vnodes=config["vnodes"])
+                             vnodes=config["vnodes"], replicas=config["replicas"])
     if args.servers:
         return ClusterClient(load_servers(args.servers))
     return KVClient(args.host, args.port)
@@ -449,8 +546,8 @@ def main():
     parser.add_argument("--host", default="127.0.0.1", help="sunucu adresi (varsayılan: 127.0.0.1)")
     parser.add_argument("--port", type=int, help="sunucu portu (tek sunucu modu)")
     parser.add_argument("--servers", help="servers.json yolu (Level 2 küme modu; --port ile birlikte kullanılmaz)")
-    parser.add_argument("--cluster", help="servers_level3.json yolu (Level 3 sharding; --port ve --servers ile "
-                                          "birlikte kullanılmaz)")
+    parser.add_argument("--cluster", help="servers_level3.json / servers_level4.json yolu (sharding; kopya sayısı "
+                                          "dosyadaki \"replicas\"; --port ve --servers ile birlikte kullanılmaz)")
     parser.add_argument("--placement", choices=VALID_PLACEMENTS,
                         help="dosyadaki yerleştirmeyi geçersiz kıl (yalnızca --cluster ile)")
     parser.add_argument("command", nargs=argparse.REMAINDER,

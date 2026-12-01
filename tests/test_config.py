@@ -168,7 +168,9 @@ class TestLoadShardConfig(ConfigTestCase):
 
     def test_valid_file(self):
         config = self.load({"placement": "modn", "vnodes": 10, "servers": [NODE0, NODE1, NODE2]})
-        self.assertEqual(config, {"placement": "modn", "vnodes": 10, "servers": [NODE0, NODE1, NODE2]})
+        # Level 4 added "replicas" to the returned dict; a Level 3 file without it gets 1 (Level 3 behaviour)
+        self.assertEqual(config, {"placement": "modn", "vnodes": 10, "replicas": 1,
+                                  "servers": [NODE0, NODE1, NODE2]})
 
     def test_defaults(self):
         # placement missing -> "ring"; vnodes missing -> the ring's own default (50)
@@ -270,6 +272,73 @@ class TestLoadShardConfig(ConfigTestCase):
         path = self.write({"servers": [NODE0, NODE1]})
         with self.assertRaises(ConfigError):
             load_servers(path)
+
+
+class TestReplicas(ConfigTestCase):
+    """Level 4 (plan 3.5): the "replicas" field of the sharding file."""
+
+    def load(self, content):
+        return load_shard_config(self.write(content, "servers_level4.json"))
+
+    def assertReplicasError(self, content, fragment="replicas"):
+        path = self.write(content, "servers_level4.json")
+        with self.assertRaises(ConfigError) as ctx:
+            load_shard_config(path)
+        self.assertIn(fragment, str(ctx.exception))
+
+    def test_default_is_one(self):
+        # No field -> 1, so every Level 3 file keeps its exact meaning
+        self.assertEqual(self.load({"servers": [NODE0, NODE1, NODE2]})["replicas"], 1)
+
+    def test_valid_values(self):
+        three = [NODE0, NODE1, NODE2]
+        for replicas in (1, 2, 3):                                  # 3 = every server holds every key
+            with self.subTest(replicas=replicas):
+                self.assertEqual(self.load({"replicas": replicas, "servers": three})["replicas"], replicas)
+
+    def test_zero_and_negative_are_rejected(self):
+        for replicas in (0, -1):
+            with self.subTest(replicas=replicas):
+                self.assertReplicasError({"replicas": replicas, "servers": [NODE0, NODE1]})
+
+    def test_wrong_types_are_rejected(self):
+        # True == 1 in Python: without the bool check, "replicas": true would silently mean 1
+        for replicas in (True, False, "2", 2.0, None, [2]):
+            with self.subTest(replicas=replicas):
+                self.assertReplicasError({"replicas": replicas, "servers": [NODE0, NODE1]})
+
+    def test_more_copies_than_servers_is_rejected(self):
+        self.assertReplicasError({"replicas": 3, "servers": [NODE0, NODE1]}, "number of servers (2)")
+
+    def test_sixteen_servers_are_allowed(self):
+        servers = [{"host": "127.0.0.1", "port": 6000 + i} for i in range(16)]
+        self.assertEqual(len(self.load({"replicas": 2, "servers": servers})["servers"]), 16)
+
+    def test_seventeen_servers_are_rejected(self):
+        # seq = clock * 16 + node_index: a 17th server would have index 16 and collide with clock+1
+        servers = [{"host": "127.0.0.1", "port": 6000 + i} for i in range(17)]
+        self.assertReplicasError({"servers": servers}, "at most 16 servers")
+
+    def test_server_limit_applies_to_replicas_one_too(self):
+        # One rule for every sharding file (plan 3.5); the message must not blame "replicas"
+        servers = [{"host": "127.0.0.1", "port": 6000 + i} for i in range(17)]
+        self.assertReplicasError({"replicas": 1, "servers": servers}, "servers")
+
+    def test_the_real_servers_level4_json_is_valid(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        config = load_shard_config(os.path.join(root, "servers_level4.json"))
+        self.assertEqual(config["replicas"], 2)
+        self.assertEqual([s["port"] for s in config["servers"]], [5000, 5001, 5002])
+
+    def test_the_real_servers_level3_json_still_means_one_copy(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.assertEqual(load_shard_config(os.path.join(root, "servers_level3.json"))["replicas"], 1)
+
+    def test_level4_file_is_still_rejected_by_load_servers(self):
+        # servers_level4.json has no roles: the Level 2 loader must not accept it
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with self.assertRaises(ConfigError):
+            load_servers(os.path.join(root, "servers_level4.json"))
 
 
 class TestPlacementContract(unittest.TestCase):
