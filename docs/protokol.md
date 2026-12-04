@@ -4,7 +4,7 @@
 > Paralel çalışmanın tek şartı bu belgedir: client'ı yazan ile sunucuyu yazan kişi birbirini beklemeden, yalnızca buna bakarak çalışabilmelidir.
 > Değişiklikler yalnızca Pull Request ile ve üç kişinin onayıyla yapılır. Her değişiklik en alttaki **Değişiklik geçmişi** bölümüne yazılır.
 
-**Sürüm:** 1.3 (01.12.2026)
+**Sürüm:** 1.4 (04.12.2026)
 
 ---
 
@@ -145,6 +145,7 @@ python -m client.client --servers servers.json GET k1
 | `ERR NOT_PRIMARY <port>` | Backup'a client'tan `SET` geldi; `<port>` primary'nin portu | 2 |
 | `ERR WRONG_NODE <port>` | Sunucu key'in sahiplerinden biri değil; `<port>` key'in ilk sahibinin portu | 3 |
 | `ERR SYNCING` | Sunucu yeniden başladı ve diğer sunuculardan veri çekiyor; client diğer kopyaya gider | 4 |
+| `ERR STALE <sayı>` | Sunucular arası: eski term'li `LEAD` ya da eski view_id'li `VIEW`; sayı cevabı verenin güncel değeri | 5 |
 
 ---
 
@@ -165,8 +166,7 @@ python -m client.client --servers servers.json GET k1
 |---|---|---|---|
 | `REPL <seq> <key> <value>` | `OK` / `ERR FULL` | Primary'den backup'a kopyalama. Bu mesajda satır 4 parçaya bölünür: `split(" ", 3)`. | 2 |
 | `SYNC <port>` | `ENTRY <seq> <key> <value>` satırları, ardından `END` | Yeniden başlayan backup tüm depoyu çeker. `<port>`: isteği gönderen backup'ın dinlediği port; primary bu backup'ı yeniden "canlı" sayar (sürüm 1.1: sürüm 1.0'da `SYNC` argümansızdı). | 2 |
-| `PING` | `PONG` | Heartbeat (500 ms'de bir) | 5 |
-| `VOTE <term> <aday_port>` | `GRANT` / `DENY` | Raft-lite leader seçimi | 5 |
+| `PING <port>`, `VOTE`, `LEAD`, `VIEW`, `LEADER` | | Level 5: ayrıntılar en alttaki **Sürüm 1.4** bölümünde (taslaktaki `GRANT`/`DENY` yerine `VOTE_OK`/`VOTE_NO`) | 5 |
 
 ### 5.2.1 Sayı alanları, kontrol sırası ve satır uzunluğu (sürüm 1.1)
 
@@ -233,6 +233,7 @@ client `ERR FULL` alır; diğer sahip kapalıysa key şimdilik tek kopyadır.
 | 18.11.2026 | 1.1 | `SYNC <port>` (argümansız `SYNC` artık geçersiz); `REPL`/`ENTRY`/`END` ayrıştırma kuralları; `seq` ve `port` yalnızca ASCII rakam, ≥ 1, `port` ≤ 65535; `REPL` kontrol sırası (komut, seq, key, value); satır uzunluğu hesabı (4122/4123); `ERR NOT_PRIMARY <port>` biçimi; client `--servers` yönlendirme kuralları | Öğrenci2 |
 | 26.11.2026 | 1.2 | `ERR WRONG_NODE <port>`; sharding kuralları (her key yalnızca sahibinde, yerleştirme `common/ring.py` içindeki `make_placement`, düğüm kimliği `host:port`); sunucu `--cluster` / `--placement` / `--vnodes` | Öğrenci2 |
 | 01.12.2026 | 1.3 | `ERR SYNCING`; her key iki sahipte (`make_owners`, `replicas`), iki sahip de yazma kabul eder; `seq` artık Lamport saati (`saat × 16 + sunucu sırası`); WRONG_NODE/REPL/SYNC'te sahiplik "sahiplerden biri" demek; yapılandırmada `replicas` alanı ve en fazla 16 sunucu; client failover kuralları; taslaktaki `ERR UNAVAILABLE` kaldırıldı (hiç uygulanmadı) | Öğrenci2 |
+| 04.12.2026 | 1.4 | Level 5: `PING <port>` / `PONG`; `VOTE <term> <port>` / `VOTE_OK`/`VOTE_NO <term>` (taslaktaki `GRANT`/`DENY` yerine); `LEAD <term> <port>` / `OK <term>` / `ERR STALE <term>`; `VIEW <view_id> <port,...>` / `OK` / `ERR STALE <view_id>`; `LEADER` / `LEADER <term> <port>` / `LEADER NONE <term>`; yapılandırmada `self_healing` | Öğrenci2 |
 
 
 ## Sürüm 1.2 (Level 3): sharding
@@ -411,3 +412,78 @@ python -m client.client --cluster servers_level4.json            # shell; STATS:
 ```
 
 Sunucudaki `--replicas`, dosyadakini geçersiz kılar (yalnızca ölçüm betikleri için).
+
+
+## Sürüm 1.4 (Level 5): heartbeat, leader seçimi, view
+
+Level 5'te sunucular birbirinin arızasını kendileri fark eder (heartbeat), kendi aralarında bir leader
+seçer (Raft'ın yalnızca seçim kısmı) ve leader kümede kimin olduğunu (**view**) duyurur. Bu bölümdeki
+mesajların hepsi **sunucular arasıdır**; client yalnızca `LEADER`'ı kullanır (demo, test, ölçüm).
+Tasarım kararları için bkz. `level5_gorevler.md`, bölüm 3.1.
+
+### Mesajlar
+
+| İstek | Cevap | Ne zaman |
+|---|---|---|
+| `PING <port>` | `PONG` | Heartbeat, 500 ms'de bir. `<port>`: gönderenin dinlediği port. |
+| `VOTE <term> <port>` | `VOTE_OK <term>` / `VOTE_NO <term>` | Aday `<port>`, `<term>` için oy istiyor. Cevaptaki term, cevabı verenin **güncel** term'i. |
+| `LEAD <term> <port>` | `OK <term>` / `ERR STALE <term>` | Leader heartbeat'i. Küçük term → `ERR STALE` (eski leader bunu görünce follower'a döner). |
+| `VIEW <view_id> <port,port,...>` | `OK` / `ERR STALE <view_id>` | Leader'ın üyelik kararı. Eski `view_id` → `ERR STALE` ve cevabı verenin güncel view_id'si. |
+| `LEADER` | `LEADER <term> <port>` / `LEADER NONE <term>` | Bu sunucuya göre şu an leader kim. Seçimden önce `LEADER NONE 0`. |
+
+Örnek (5001 term 3'te aday, 5000'den oy istiyor, sonra leader olarak heartbeat gönderiyor):
+```
+5001 -> 5000:  VOTE 3 5001
+5000 -> 5001:  VOTE_OK 3
+5001 -> 5000:  LEAD 3 5001
+5000 -> 5001:  OK 3
+5001 -> 5000:  VIEW 3001 5000,5001
+5000 -> 5001:  OK
+client -> 5000: LEADER
+5000 -> client: LEADER 3 5001
+```
+
+### Ayrıştırma kuralları
+
+1. Bu mesajlarda value yok: satır `split(" ")` ile bölünür ve parça sayısı **tam** olmalı.
+   Fazla ya da eksik argüman, çift boşluk ve sondaki boşluk geçersizdir (`SYNC` ile aynı katılık).
+2. `term`, `view_id` ve port, `seq` ile aynı kuralla okunur (bölüm 5.2.1): yalnızca ASCII rakamlar,
+   değer ≥ 1, port ≤ 65535. **term 0 ve view_id 0 gönderilmez**: başlangıç term'i ve başlangıç
+   view'ı 0'dır, ama bir aday term'ini artırarak (≥ 1), leader ise yeni bir view_id ile gönderir.
+3. Kontrol sırası: komut → sayı (term / view_id) → port / üye listesi. Her hata `ERR UNKNOWN`
+   (bunlar client komutu değil; yanlış biçim bir programlama hatasıdır).
+4. Üye listesi: en az bir port, virgülle ayrılır, virgülün yanında boşluk yok, boş eleman yok,
+   aynı port iki kez yok. Sıra korunur (anlamını alan taraf belirler).
+5. Komut adlarında büyük/küçük harf fark etmez (`ping` = `PING`). `LEAD` ve `LEADER` ayrı komutlardır.
+6. `ERR STALE` **her zaman bir sayıyla** gönderilir. Bu bir yönlendirme değildir: `parse_wrong_node` /
+   `parse_not_primary` onu tanımaz.
+7. Cevap okuma (`parse_vote_reply`, `parse_lead_reply`, `parse_leader`, `parse_stale`): tam eşleşme
+   değilse `None`. Bir aday için `None` **oy yok** demektir; bozuk bir cevap asla oy sayılmaz.
+8. `LEADER` cevabındaki term 0 olabilir (hiç seçim olmadan sorulursa); bu yüzden orada 0 geçerlidir.
+
+### Bir Level 4 sunucusu
+
+`self_healing` kapalı bir sunucu bu mesajların hiçbirini işlemez, hepsine `ERR UNKNOWN` der
+(Level 1–4'teki gibi bilinmeyen komut). Yani 1.4 mesajları eski bir kümeye gönderilirse zarar vermez.
+
+### Yapılandırma dosyası: `servers_level5.json`
+
+`servers_level4.json` ile aynı, tek fark `"self_healing": true`:
+
+```json
+{
+  "placement": "ring",
+  "vnodes": 50,
+  "replicas": 2,
+  "self_healing": true,
+  "servers": [
+    {"host": "127.0.0.1", "port": 5000},
+    {"host": "127.0.0.1", "port": 5001},
+    {"host": "127.0.0.1", "port": 5002}
+  ]
+}
+```
+
+- `self_healing`: `true` ya da `false` (JSON bool; `1` ya da `"true"` geçersiz). Yoksa `false`, yani
+  Level 3 ve 4 dosyaları değişmeden eski anlamlarında kalır.
+- `self_healing: true` yalnızca `replicas` ≥ 2 ile geçerlidir: tek kopyada onarılacak bir şey yoktur.

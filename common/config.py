@@ -121,18 +121,22 @@ def load_servers(path="servers.json"):
 
 
 def load_shard_config(path="servers_level3.json"):
-    """Level 3/4: read and validate a sharding cluster file (servers_level3.json, servers_level4.json).
+    """Level 3/4/5: read and validate a sharding cluster file (servers_level3/4/5.json).
 
     File format:
         {"placement": "ring", "vnodes": 50, "replicas": 2,
          "servers": [{"host": "127.0.0.1", "port": 5000}, ...]}
 
-    Returns {"placement": "ring" | "modn", "vnodes": int, "replicas": int, "servers": [{"host", "port"}, ...]}.
+    Returns {"placement": "ring" | "modn", "vnodes": int, "replicas": int, "self_healing": bool,
+             "servers": [{"host", "port"}, ...]}.
     "placement" defaults to "ring", "vnodes" to DEFAULT_VNODES and "replicas" to 1 when missing.
     replicas = 1 is exactly Level 3 (one copy per key); that is why servers_level3.json, which has
     no "replicas" field, keeps working unchanged. Level 4 uses replicas = 2 (owner + backup).
     replicas must be an int from 1 to the number of servers (a key cannot have more copies than
     there are servers), and at most MAX_NODES servers are allowed (Level 4's seq format, see ring.py).
+    Level 5: "self_healing" (default False) switches on heartbeat, leader election and the view
+    (docs/level5_gorevler.md, 3.3). It must be a real bool and needs replicas >= 2: with one copy
+    per key there is nothing to repair after a failure, so a file asking for it is a mistake.
     The server order is kept (modn depends on it; the ring does not, but a stable order
     is still useful for messages and for the client's STATS listing).
     Raises ConfigError for every problem, in the same style as load_servers.
@@ -180,7 +184,17 @@ def load_shard_config(path="servers_level3.json"):
         raise ConfigError(f'{path}: "replicas" must be an integer from 1 to the number of servers '
                           f"({len(servers)}), got {replicas!r}")
 
-    return {"placement": placement, "vnodes": vnodes, "replicas": replicas, "servers": servers}
+    # Level 5. Missing -> False, so every Level 3/4 file keeps its exact old behaviour.
+    # Kayıp alan -> False: Level 3/4 dosyaları aynen eskisi gibi çalışır.
+    self_healing = data.get("self_healing", False)
+    if not isinstance(self_healing, bool):       # "true" (metin) ya da 1 kabul edilmez: tek doğru yazılış
+        raise ConfigError(f'{path}: "self_healing" must be true or false, got {self_healing!r}')
+    if self_healing and replicas < 2:
+        raise ConfigError(f'{path}: "self_healing" needs "replicas" >= 2 (with one copy per key '
+                          f"there is nothing to repair), got replicas = {replicas}")
+
+    return {"placement": placement, "vnodes": vnodes, "replicas": replicas,
+            "self_healing": self_healing, "servers": servers}
 
 
 def primary_of(servers):

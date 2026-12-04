@@ -527,3 +527,47 @@ tablosu 25.11'deki ölçümle birebir aynı: `measure_first_full`'daki değişik
 - Probleme (6): "ilk yazma ~1 sn" ve paralel toparlanma (Windows'un bağlantı reddi davranışı).
 - Fazit (8): N = 2 yalnızca tek arızaya dayanır; arıza tespiti olmadığı için geride kalan eş fark
   edilmez (Level 5).
+
+## 2026-12-04 (Öğrenci2, Level 5 Aşama A: protokol 1.4, yapılandırma)
+
+**Yapılanlar (dal `level5-election`)**
+- `common/protocol.py` 1.4: `PING <port>`, `VOTE <term> <port>`, `LEAD <term> <port>`,
+  `VIEW <view_id> <port,...>`, `LEADER`; cevaplar `PONG`, `VOTE_OK/VOTE_NO <term>`, `OK <term>`,
+  `ERR STALE <sayı>`, `LEADER <term> <port>` / `LEADER NONE <term>`. `Request`'e en sona üç alan
+  eklendi (`term`, `view_id`, `members`); eski çağrılar değişmeden çalışıyor. Her mesaj için
+  `format_*` ve cevaplar için `parse_*` fonksiyonları.
+- `common/config.py`: `load_shard_config` artık `"self_healing"` döndürüyor (yoksa `False`).
+  `servers_level5.json` = Level 4 dosyası + `"self_healing": true`.
+- `docs/protokol.md` 1.4 (başlık, hata kodu tablosu, değişiklik geçmişi, yeni bölüm).
+- Testler: `test_protocol.py` +37 (58 → 95), `test_config.py` +10 (53 → 63). Toplam 419 → 467, hepsi geçiyor.
+
+**Kararlar**
+- *Bu mesajlarda value yok, bu yüzden katı bölme:* `split(" ")` ve parça sayısı tam olmalı. Fazla
+  argüman, çift boşluk, sondaki boşluk geçersiz (`SYNC` ile aynı katılık). Hata kodu her zaman
+  `ERR UNKNOWN`: bunlar client komutu değil, yanlış biçim bir programlama hatası.
+- *term ve view_id ≥ 1:* başlangıç değerleri 0, ama hiçbir zaman gönderilmez (aday term'ini artırır,
+  leader yeni bir view_id üretir). Böylece sayılar `seq` ile aynı fonksiyonla (`_parse_positive_int`)
+  okunuyor, yeni bir kural yok. Tek istisna `LEADER` cevabı: seçimden önce sorulursa term 0 olabilir.
+- *`ERR STALE` her zaman bir sayıyla:* cevabı verenin güncel term'i ya da view_id'si. Eski leader
+  bu sayıyı görüp geride kaldığını anlar (Raft'ta daha büyük term'i gören leader'ın follower'a dönmesi).
+  Plan taslağında VIEW için sayısız `ERR STALE` vardı; iki kullanımı aynı biçimde tutmak için sayı eklendi.
+- *Oylarda `VOTE_OK/VOTE_NO`, taslaktaki `GRANT/DENY` yerine:* cevap term taşımak zorunda (aday daha
+  büyük bir term görürse adaylıktan vazgeçer), ve `VOTE` ile başlaması isteği ve cevabı yan yana okunur kılar.
+- *Bozuk bir VOTE cevabı asla oy sayılmaz:* `parse_vote_reply` tam eşleşme değilse `None` döndürüyor;
+  aday `None`'u "oy yok" saymalı. Yanlışlıkla sayılan tek bir oy, aynı term'de iki leader demek olurdu.
+- *Üye listesinde aynı port iki kez geçersiz:* bir sunucu bir view'da iki kez olamaz; ring'de de
+  aynı düğüm iki kez `ValueError` veriyor (Öğrenci1, 21.11). Sıra korunuyor, sıralamak alanın işi.
+- *`self_healing` yalnızca gerçek bir JSON bool:* `1` ve `"true"` reddediliyor (Level 2'deki `bool`
+  port tuzağının tersi). `replicas` < 2 ile `true` reddediliyor: tek kopyada onarılacak bir şey yok.
+
+**Doğrulama**
+- Mutasyon denemesi: 9 bilerek bozulmuş sürümün hepsini testler yakaladı (protokol 7: aynı üye iki
+  kez, term 0, PING'de fazla argüman, bozuk VOTE cevabı oy sayılıyor, view'da port üst sınırı yok,
+  LEADER'a argüman, LEADER NONE biçimi; config 2: `self_healing: 1`, tek kopyayla `true`).
+- Level 4 sunucusu (Öğrenci1'in kancası yokken) 1.4 mesajlarının hepsine `ERR UNKNOWN` diyor
+  (elle denendi). Yani yeni mesajlar eski bir kümeye zarar vermiyor.
+
+**Sırada (Öğrenci2, Aşama A devam)**
+- `server/election.py` ve `tests/test_election.py` (ağsız; üç `Election` nesnesi, mesajlar fonksiyon
+  çağrısıyla iletilecek).
+- Bu dal main'e girince Öğrenci1 (kancalar) ve Öğrenci3 (`repair.py`) yeni sabitleri kullanabilir.

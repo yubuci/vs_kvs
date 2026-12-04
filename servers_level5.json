@@ -1,0 +1,11 @@
+{
+  "placement": "ring",
+  "vnodes": 50,
+  "replicas": 2,
+  "self_healing": true,
+  "servers": [
+    {"host": "127.0.0.1", "port": 5000},
+    {"host": "127.0.0.1", "port": 5001},
+    {"host": "127.0.0.1", "port": 5002}
+  ]
+}

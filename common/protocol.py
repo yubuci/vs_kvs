@@ -5,10 +5,12 @@ Bu modül ağdan ve thread'lerden tamamen bağımsızdır (saf fonksiyonlar).
 Sunucu, client ve testler aynı kuralları buradan kullanır; böylece bir kural
 değişirse (ör. hoca "4080 bayt" derse) yalnızca bu dosya değişir.
 
-Kurallar için bkz. docs/protokol.md (sürüm 1.3).
+Kurallar için bkz. docs/protokol.md (sürüm 1.4).
 Sürüm 1.1 (Level 2): REPL, SYNC <port>, ENTRY/END ve ERR NOT_PRIMARY eklendi.
 Sürüm 1.2 (Level 3): ERR WRONG_NODE <port> eklendi (sharding).
 Sürüm 1.3 (Level 4): ERR SYNCING eklendi (replikasyonlu sharding, yeniden başlayan sunucu).
+Sürüm 1.4 (Level 5): PING, VOTE, LEAD, VIEW, LEADER ve cevapları (heartbeat, leader seçimi,
+                     view); ERR STALE eklendi.
 """
 
 from __future__ import annotations
@@ -33,6 +35,11 @@ CMD_GET = "GET"
 CMD_STATS = "STATS"
 CMD_REPL = "REPL"       # Level 2: primary -> backup (kopyalama)
 CMD_SYNC = "SYNC"       # Level 2: backup -> primary (tüm depoyu iste)
+CMD_PING = "PING"       # Level 5: heartbeat, "PING <port>"
+CMD_VOTE = "VOTE"       # Level 5: aday oy istiyor, "VOTE <term> <port>"
+CMD_LEAD = "LEAD"       # Level 5: leader heartbeat'i, "LEAD <term> <port>"
+CMD_VIEW = "VIEW"       # Level 5: leader'ın üyelik kararı, "VIEW <view_id> <port,port,...>"
+CMD_LEADER = "LEADER"   # Level 5: "şu an leader kim?" (demo, test, ölçüm)
 
 # Cevaplar
 RESP_OK = "OK"
@@ -41,6 +48,11 @@ RESP_VALUE = "VALUE"
 RESP_STATS = "STATS"
 RESP_ENTRY = "ENTRY"    # Level 2: SYNC cevabındaki her kayıt satırı
 RESP_END = "END"        # Level 2: SYNC cevabının son satırı
+RESP_PONG = "PONG"          # Level 5: PING cevabı
+RESP_VOTE_OK = "VOTE_OK"    # Level 5: "VOTE_OK <term>" (oy verildi)
+RESP_VOTE_NO = "VOTE_NO"    # Level 5: "VOTE_NO <term>" (oy verilmedi)
+RESP_LEADER = "LEADER"      # Level 5: "LEADER <term> <port>" ya da "LEADER NONE <term>"
+LEADER_NONE = "NONE"        # Level 5: LEADER cevabında "leader bilinmiyor"
 
 # Hata kodları (cevap satırında "ERR " öneki ile gönderilir)
 ERR_KEY = "ERR KEY"
@@ -54,6 +66,12 @@ ERR_WRONG_NODE = "ERR WRONG_NODE"     # Level 3: "ERR WRONG_NODE <port>" olarak 
 # Neden gerekli? Sunucu boş başlar; toparlanma bitmeden bir GET'e NOT_FOUND dönseydi bu bir
 # yalan olurdu (key aslında var, yalnızca henüz gelmedi).
 ERR_SYNCING = "ERR SYNCING"
+
+# Level 5 (protokol 1.4): eski bir term'li LEAD ya da eski bir view_id'li VIEW.
+# Her zaman bir sayıyla gönderilir: "ERR STALE <term>" ya da "ERR STALE <view_id>".
+# Sayı, cevabı verenin güncel değeridir; gönderen böylece geride kaldığını ve ne kadar
+# geride kaldığını öğrenir (Raft'ta eski leader'ın daha büyük term'i görüp follower'a dönmesi).
+ERR_STALE = "ERR STALE"
 
 
 class LineTooLongError(Exception):
@@ -133,6 +151,10 @@ class Request:
     error: Optional[str] = None
     seq: Optional[int] = None
     port: Optional[int] = None
+    # Level 5 (protokol 1.4). Yine en sona ve varsayılanlı: eski çağrılar değişmeden çalışır.
+    term: Optional[int] = None                  # VOTE, LEAD
+    view_id: Optional[int] = None               # VIEW
+    members: Optional[tuple] = None             # VIEW: portlar, verildiği sırayla (tuple: frozen sınıfta değişmez)
 
     @property
     def ok(self) -> bool:
@@ -146,6 +168,10 @@ def parse_line(line: str) -> Request:
         SET:  komut -> key -> value
         REPL: komut -> seq -> key -> value
         SYNC: komut -> port
+        PING: komut -> port                       (Level 5)
+        VOTE, LEAD: komut -> term -> port         (Level 5)
+        VIEW: komut -> view_id -> üye listesi     (Level 5)
+        LEADER: argümansız                        (Level 5)
     Satır uzunluğu kontrolü burada değil, read_line() içinde yapılır.
     Kapasite kontrolü (ERR FULL) Store'un işidir.
     """
@@ -209,7 +235,83 @@ def parse_line(line: str) -> Request:
             return Request(error=ERR_UNKNOWN)
         return Request(cmd=CMD_SYNC, port=port)
 
+    if cmd in _LEVEL5_COMMANDS:
+        return _parse_level5(cmd, line)
+
     return Request(error=ERR_UNKNOWN)
+
+
+# ---------------------------------------------------------------------------
+# Level 5 (protokol 1.4): sunucular arası heartbeat, seçim ve view mesajları
+# ---------------------------------------------------------------------------
+
+_LEVEL5_COMMANDS = (CMD_PING, CMD_VOTE, CMD_LEAD, CMD_VIEW, CMD_LEADER)
+
+
+def _parse_level5(cmd: str, line: str) -> Request:
+    """PING / VOTE / LEAD / VIEW / LEADER satırlarını ayrıştırır.
+
+    Bu mesajlarda value yok, yani her parça tek kelimedir. Bu yüzden satır split(" ") ile
+    (sınırsız) bölünür ve parça sayısı TAM olarak beklenen kadar olmalıdır: fazla argüman,
+    eksik argüman, çift boşluk ve sondaki boşluk geçersizdir (SYNC'teki bilinçli katılığın aynısı).
+    Her hata ERR UNKNOWN: bunlar client komutu değil, sunucular arası mesajlardır; yanlış biçim
+    bir programlama hatasıdır ve KEY/VALUE gibi ayrıntılı bir kod gerektirmez.
+    Sayılar (term, view_id, port) _parse_positive_int ile, yani SYNC'teki portla aynı kuralla okunur.
+    """
+    parts = line.split(" ")
+
+    if cmd == CMD_LEADER:
+        if len(parts) != 1:
+            return Request(error=ERR_UNKNOWN)
+        return Request(cmd=CMD_LEADER)
+
+    if cmd == CMD_PING:
+        if len(parts) != 2:
+            return Request(error=ERR_UNKNOWN)
+        port = _parse_positive_int(parts[1], upper=MAX_PORT)
+        if port is None:
+            return Request(error=ERR_UNKNOWN)
+        return Request(cmd=CMD_PING, port=port)
+
+    if cmd in (CMD_VOTE, CMD_LEAD):
+        # Kontrol sırası: term, sonra port (REPL'deki "önce sayı, sonra gerisi" mantığı)
+        if len(parts) != 3:
+            return Request(error=ERR_UNKNOWN)
+        term = _parse_positive_int(parts[1])    # term >= 1: başlangıçtaki 0 hiçbir zaman gönderilmez
+        port = _parse_positive_int(parts[2], upper=MAX_PORT)
+        if term is None or port is None:
+            return Request(error=ERR_UNKNOWN)
+        return Request(cmd=cmd, term=term, port=port)
+
+    # CMD_VIEW
+    if len(parts) != 3:
+        return Request(error=ERR_UNKNOWN)
+    view_id = _parse_positive_int(parts[1])     # view_id >= 1: başlangıç view'ı (0) gönderilmez
+    members = _parse_members(parts[2])
+    if view_id is None or members is None:
+        return Request(error=ERR_UNKNOWN)
+    return Request(cmd=CMD_VIEW, view_id=view_id, members=members)
+
+
+def _parse_members(text: str) -> Optional[tuple]:
+    """'5000,5001,5002' -> (5000, 5001, 5002); geçersizse None.
+
+    Kurallar: en az bir port; virgülle ayrılır, virgülün yanında boşluk yok; boş eleman yok
+    ("5000,,5001", "5000," geçersiz); her eleman geçerli bir port (1..65535); aynı port iki
+    kez yok (bir sunucu bir view'da iki kez bulunamaz; ring'de de ValueError olurdu).
+    Sıra korunur: hangi sırayla gönderildiyse öyle döner (anlamı sırasız bir küme olsa da,
+    karşılaştırmayı ve log'u yapan taraf karar versin).
+    """
+    items = text.split(",")
+    ports = []
+    for item in items:
+        port = _parse_positive_int(item, upper=MAX_PORT)
+        if port is None:                        # boş eleman da burada yakalanır ("" -> None)
+            return None
+        ports.append(port)
+    if len(set(ports)) != len(ports):
+        return None
+    return tuple(ports)
 
 
 # ---------------------------------------------------------------------------
@@ -361,3 +463,121 @@ def parse_wrong_node(response: str) -> Optional[int]:
     things (Level 2 role vs Level 3 ownership) and must never be mixed up.
     """
     return _parse_err_port(response, ERR_WRONG_NODE)
+
+
+# ---------------------------------------------------------------------------
+# Level 5 (protokol 1.4): mesaj ve cevap biçimleri
+# ---------------------------------------------------------------------------
+# Kural: her format_* fonksiyonunun çıktısını parse_line (istekler) ya da ilgili parse_*
+# fonksiyonu (cevaplar) tam olarak geri okuyabilir; testler bunu gidiş-dönüş olarak doğrular.
+
+def format_ping(port: int) -> str:
+    """Heartbeat isteği: 'PING 5000' (<port>: gönderenin dinlediği port)."""
+    return f"{CMD_PING} {port}"
+
+
+def format_vote(term: int, port: int) -> str:
+    """Oy isteği: 'VOTE 3 5001' (aday 5001, term 3 için oy istiyor)."""
+    return f"{CMD_VOTE} {term} {port}"
+
+
+def format_lead(term: int, port: int) -> str:
+    """Leader heartbeat'i: 'LEAD 3 5001' (5001, term 3'ün leader'ı)."""
+    return f"{CMD_LEAD} {term} {port}"
+
+
+def format_view(view_id: int, members) -> str:
+    """Üyelik kararı: 'VIEW 3001 5000,5002'. members: port listesi (boş olamaz)."""
+    if not members:
+        raise ValueError("a view needs at least one member")
+    return f"{CMD_VIEW} {view_id} " + ",".join(str(p) for p in members)
+
+
+def format_vote_reply(granted: bool, term: int) -> str:
+    """VOTE cevabı: 'VOTE_OK 3' ya da 'VOTE_NO 4' (term: cevabı verenin GÜNCEL term'i)."""
+    return f"{RESP_VOTE_OK if granted else RESP_VOTE_NO} {term}"
+
+
+def parse_vote_reply(response: str) -> Optional[tuple]:
+    """'VOTE_OK 3' -> (True, 3); 'VOTE_NO 4' -> (False, 4); başka her şey -> None.
+
+    None, adayın "oy yok" saymasıdır: bozuk ya da beklenmeyen bir cevap asla oy sayılmaz.
+    """
+    for word, granted in ((RESP_VOTE_OK, True), (RESP_VOTE_NO, False)):
+        term = _parse_word_number(response, word)
+        if term is not None:
+            return granted, term
+    return None
+
+
+def format_lead_reply(accepted: bool, term: int) -> str:
+    """LEAD cevabı: 'OK 3' (kabul) ya da 'ERR STALE 4' (gönderenin term'i eski; 4 güncel term)."""
+    return f"{RESP_OK} {term}" if accepted else format_stale(term)
+
+
+def parse_lead_reply(response: str) -> Optional[tuple]:
+    """'OK 3' -> (True, 3); 'ERR STALE 4' -> (False, 4); başka her şey -> None."""
+    term = _parse_word_number(response, RESP_OK)
+    if term is not None:
+        return True, term
+    term = parse_stale(response)
+    if term is not None:
+        return False, term
+    return None
+
+
+def format_stale(number: int) -> str:
+    """'ERR STALE 4': LEAD'e (number = güncel term) ya da VIEW'a (number = güncel view_id) cevap."""
+    return f"{ERR_STALE} {number}"
+
+
+def parse_stale(response: str) -> Optional[int]:
+    """'ERR STALE <sayı>' -> sayı; başka her şey -> None.
+
+    ERR NOT_PRIMARY / ERR WRONG_NODE ile aynı katı kural (_parse_err_port gibi), ama sayı bir
+    port değil, bu yüzden üst sınır yok.
+    """
+    prefix = ERR_STALE + " "
+    if not response.startswith(prefix):
+        return None
+    return _parse_positive_int(response[len(prefix):])
+
+
+def format_leader(term: int, port: Optional[int]) -> str:
+    """LEADER cevabı: 'LEADER 3 5001' ya da leader bilinmiyorsa 'LEADER NONE 3'.
+
+    term 0 olabilir (hiç seçim olmadan hemen sorulursa); bu yüzden burada >= 0 kabul edilir.
+    """
+    if port is None:
+        return f"{RESP_LEADER} {LEADER_NONE} {term}"
+    return f"{RESP_LEADER} {term} {port}"
+
+
+def parse_leader(response: str) -> Optional[tuple]:
+    """'LEADER 3 5001' -> (3, 5001); 'LEADER NONE 3' -> (3, None); başka her şey -> None."""
+    parts = response.split(" ")
+    if len(parts) != 3 or parts[0] != RESP_LEADER:
+        return None
+    if parts[1] == LEADER_NONE:
+        term = _parse_non_negative_int(parts[2])
+        return None if term is None else (term, None)
+    term = _parse_non_negative_int(parts[1])
+    port = _parse_positive_int(parts[2], upper=MAX_PORT)
+    if term is None or port is None:
+        return None
+    return term, port
+
+
+def _parse_word_number(response: str, word: str) -> Optional[int]:
+    """'<word> <sayı>' -> sayı (>= 1); tam eşleşme değilse None. 'OK' tek başına None döner."""
+    prefix = word + " "
+    if not response.startswith(prefix):
+        return None
+    return _parse_positive_int(response[len(prefix):])
+
+
+def _parse_non_negative_int(text: str) -> Optional[int]:
+    """_parse_positive_int ile aynı katılık, ama 0 da geçerli (LEADER cevabındaki term için)."""
+    if text == "0":
+        return 0
+    return _parse_positive_int(text)
