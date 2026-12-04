@@ -571,3 +571,47 @@ tablosu 25.11'deki ölçümle birebir aynı: `measure_first_full`'daki değişik
 - `server/election.py` ve `tests/test_election.py` (ağsız; üç `Election` nesnesi, mesajlar fonksiyon
   çağrısıyla iletilecek).
 - Bu dal main'e girince Öğrenci1 (kancalar) ve Öğrenci3 (`repair.py`) yeni sabitleri kullanabilir.
+
+## 2026-12-05 (Öğrenci2, Level 5 Aşama A: `server/election.py`)
+
+**Yapılanlar (dal `level5-election`)**
+- `server/election.py`: Raft'ın yalnızca seçim kısmı. Durumlar follower / candidate / leader;
+  `term`; term başına en fazla bir oy; çoğunluk (3 sunucuda 2); leader 500 ms'de bir `LEAD`;
+  daha büyük term gören herkes follower olur. Arayüz plan 3.5'teki gibi: `handle(req)` (VOTE, LEAD,
+  LEADER), `is_leader()`, `leader()`, `term()`, `start()` / `stop()`, `on_leader_change(port, term)`.
+- `tests/test_election.py`: 29 test. Toplam 467 → 496, hepsi geçiyor.
+
+**Kararlar**
+- *Zaman ve ağ dışarıdan verilir:* `tick(now)` "şu an saat şu" der; `send(peer, line)` mesajı taşır.
+  `start()` bunları gerçek saat ve TCP ile kullanıyor; testler sahte saat ve sahte ağla (`Sim`).
+  Böylece 100 rastgele senaryo 1 sn'nin altında ve her seferinde aynı sonuçla çalışıyor.
+- *Kilit, ağ beklenirken tutulmuyor:* iki aday aynı anda birbirine VOTE gönderirse ikisi de karşı
+  tarafın isteğini cevaplayabilmeli. Bedeli: oylar dönünce "hâlâ aynı term'in adayı mıyım?" diye
+  yeniden bakmak gerekiyor (aradaki LEAD'i kaçırmamak için; bunun için ayrı bir test var).
+- *Oy verince seçim süresi sıfırlanıyor* (Raft'taki gibi): yoksa oy veren follower, adayın ilk
+  LEAD'inden önce kendisi aday olup seçimi bozabiliyor.
+- *"Check quorum" (Raft'tan küçük bir ek):* leader en uzun seçim süresi (3 sn) boyunca çoğunluktan
+  LEAD onayı alamazsa kendiliğinden follower olur. Ağdan kopmuş eski bir leader böylece sonsuza kadar
+  "leader'ım" demiyor; Öğrenci3'ün `propose` çağrısı da yalnızca çoğunluğu gören bir leader'dan gelir.
+- *Yeni bağlantı her mesajda* (`tcp_send`, 0,3 sn zaman aşımı): seçim mesajları seyrek; bağlantı
+  tutmanın getirisi yok, kopmuş bağlantıyı yönetmenin karmaşıklığı var.
+- *Bilerek yok:* log replikasyonu, oy verirken log karşılaştırması, term'in diske yazılması (yeniden
+  başlayan sunucu term 0'dan başlar ve ilk LEAD ile öğrenir).
+
+**Doğrulama**
+- Güvenlik: 100 rastgele senaryoda (sık leader düşmesi ve geri dönmesi, kısa süreler) aynı term'de
+  iki leader **hiç** görülmedi; üçü aynı anda aday olunca da (en kötü durum) aynı sonuç.
+- Mutasyon denemesi: 11 bilerek bozulmuş sürümün hepsi yakalandı (term başına iki oy, çoğunluk 1,
+  eski term'e oy, eski LEAD kabulü, term artmıyor, büyük term yok sayılıyor, oy dönünce durum
+  kontrolü yok, check quorum yok, heartbeat yok, oy verince süre sıfırlanmıyor, eski term'li
+  VOTE_OK sayılıyor). İlk denemede 3'ü yakalanmadı; onlar için hedefli testler eklendi.
+- Gerçek TCP ile bir test: 3 küçük sunucu, seçim, leader durdurulunca yeniden seçim.
+
+**Ölçüm için çevrimdışı tahmin** (sahte saat, 200 senaryo, plandaki değerler 1,5–3 sn / 0,5 sn):
+leader düştükten sonra yeni leader **medyan 1,66 sn** (en az 1,27, en çok 2,75). Neden 1,5'in
+altında olabiliyor: follower'ların sayacı leader'ın SON LEAD'inden başlıyor, düşme ondan en fazla
+0,5 sn sonra. İlk seçimde 200 senaryonun hiçbirinde ikinci tur gerekmedi (split vote yok).
+Gerçek ölçüm (`measure_election.py`, Aşama B) buna ağ gecikmesi kadar eklemeli.
+
+**Sırada (Öğrenci2, Aşama B):** Öğrenci1'in kancası gelince client'ta `LEADER`,
+`tests/measure_election.py`, `scripts/demo_level5.py`.
