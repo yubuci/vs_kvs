@@ -473,6 +473,37 @@ class TestReplicatedExecute(unittest.TestCase):
         self.assertEqual(total, 2 * 30)
 
 
+class TestSyncingDurumu(unittest.TestCase):
+    """Level 4: toparlanma sürerken (ready = False) SET/GET -> ERR SYNCING, REPL/STATS normal."""
+
+    def setUp(self):
+        self.node = replicated_node(5000)
+        self.key = key_with_owners(self.node.owners, 5000, 5001)
+        self.node.ready = False
+
+    def test_set_get_syncing(self):
+        self.assertEqual(execute(self.node, f"SET {self.key} v"), "ERR SYNCING")
+        self.assertEqual(execute(self.node, f"GET {self.key}"), "ERR SYNCING")
+        self.assertIsNone(self.node.store.get(self.key))              # yazılmadı
+        self.assertEqual(self.node.replicator.calls, [])              # kopya da gönderilmedi
+
+    def test_repl_ve_stats_islenir(self):
+        # Diğer sunucular bizi "alive" yapınca hemen REPL gönderir; kaybolmamalı
+        self.assertEqual(execute(self.node, f"REPL 33 {self.key} kopya"), "OK")
+        self.assertEqual(self.node.store.get(self.key), "kopya")
+        self.assertEqual(execute(self.node, "STATS"), "STATS 1")
+
+    def test_sahibi_olmadigi_key_once_wrong_node(self):
+        # Sahiplik kontrolü önce: client yanlış sunucuya geldiyse doğru yere yönlensin
+        other = key_with_owners(self.node.owners, 5001, 5002)
+        self.assertEqual(execute(self.node, f"GET {other}"), "ERR WRONG_NODE 5001")
+
+    def test_hazir_olunca_normal(self):
+        self.node.ready = True
+        self.assertEqual(execute(self.node, f"SET {self.key} v"), "OK")
+        self.assertEqual(execute(self.node, f"GET {self.key}"), "VALUE v")
+
+
 class TestReplicatedSetSonuclari(unittest.TestCase):
     """What the server answers depending on the other owner's result (section 3.6)."""
 

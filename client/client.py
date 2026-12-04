@@ -24,28 +24,7 @@ from common.protocol import (
     CMD_GET, CMD_SET, CMD_STATS, ENCODING, ERR_SYNCING, RESP_STATS, encode_line, format_stats,
     parse_not_primary, parse_wrong_node, read_line,
 )
-from common.ring import DEFAULT_VNODES, node_id
-
-try:
-    from common.ring import make_owners
-except ImportError:
-    # TODO(Level 4): TEMPORARY stand-in, a copy of Öğrenci1's make_owners (level4-server branch,
-    # plan 3.2) so the client can be written and tested before that branch is merged.
-    # Delete this whole except block (keep only the import) once level4-server is in main.
-    from common.ring import HashRing, stable_hash
-
-    def make_owners(mode, nodes, n, vnodes=DEFAULT_VNODES):
-        nodes = list(nodes)
-        if n < 1 or n > len(nodes):
-            raise ValueError(f"n must be between 1 and the number of nodes ({len(nodes)}), got {n}")
-        if mode == "ring":
-            ring = HashRing(nodes, vnodes)
-            return lambda key: ring.nodes_for(key, n)
-        if mode == "modn":
-            if len(set(nodes)) != len(nodes):
-                raise ValueError("duplicate node in the list")
-            return lambda key: [nodes[(stable_hash(key) + k) % len(nodes)] for k in range(n)]
-        raise ValueError(f"unknown placement mode: {mode!r}")
+from common.ring import DEFAULT_VNODES, make_owners, node_id
 
 TIMEOUT = 3.0   # saniye; bağlanma ve cevap bekleme için (docs/protokol.md)
 

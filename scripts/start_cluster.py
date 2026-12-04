@@ -39,6 +39,7 @@ import time
 from client.client import KVClient, KVError
 
 from common.config import ConfigError, load_servers, load_shard_config
+from common.protocol import ERR_SYNCING
 
 # Depo kökü: betik nereden çağrılırsa çağrılsın sunucular buradan başlatılır
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -52,10 +53,6 @@ DEFAULT_SERVERS = [
 
 READY_TIMEOUT = 5.0   # saniye; bir sunucunun bağlantı kabul etmeye başlaması için
 SYNC_TIMEOUT = 15.0   # saniye; yeniden başlayan sunucunun diğerlerinden veri çekmesi için
-
-# Protokol 1.3 (docs/level4_gorevler.md, 3.4). TODO(Level 4): Öğrenci2'nin protocol.py'si
-# main'e girince common.protocol.ERR_SYNCING'den alınacak; değer aynı.
-ERR_SYNCING = "ERR SYNCING"
 
 
 class ClusterError(Exception):
