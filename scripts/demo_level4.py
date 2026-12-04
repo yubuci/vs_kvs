@@ -31,60 +31,10 @@ from collections import Counter
 from client.client import KVClient, KVError, ShardedClient, format_stats_report
 from common.config import ConfigError, load_shard_config
 from common.protocol import RESP_OK
-from common.ring import node_id
-from scripts.start_cluster import ClusterError, start_cluster, stop_cluster
-
-try:
-    from common.ring import make_owners
-except ImportError:
-    from client.client import make_owners     # TODO(Level 4): TEMPORARY, remove when level4-server is in main
-
-try:
-    from scripts.start_cluster import restart_server, stop_server, wait_synced
-except ImportError:
-    # TODO(Level 4): TEMPORARY stand-ins for Öğrenci3's helpers (plan 3.8), so the demo can be run
-    # before level4-recovery is merged. Delete this except block once it is in main.
-    import subprocess
-    import time
-
-    from scripts.start_cluster import REPO_ROOT, wait_ready
-
-    def _find(running, port):
-        for i, (server, _proc) in enumerate(running):
-            if server["port"] == port:
-                return i
-        raise ClusterError(f"no running server on port {port}")
-
-    def stop_server(running, port):
-        """Stop ONE server (a crash for the others). Its entry stays in `running` for restart_server."""
-        stop_cluster([running[_find(running, port)]])
-
-    def restart_server(running, port):
-        """Start the stopped server again with the SAME command line (Popen keeps it in proc.args)."""
-        i = _find(running, port)
-        server, old = running[i]
-        proc = subprocess.Popen(old.args, cwd=REPO_ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        running[i] = (server, proc)
-        wait_ready(proc, server["host"], server["port"])
-        return proc
-
-    def wait_synced(host, port, timeout):
-        """Poll with GET until the server stops answering ERR SYNCING. True = recovered in time.
-
-        Several probe keys, not one: a server that checks ownership first answers WRONG_NODE for a
-        key it does not hold, even while syncing. With 16 keys at least one is held (2/3 each).
-        """
-        probes = [f"GET probe{i}" for i in range(16)]
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            try:
-                with KVClient(host, port, timeout=1.0) as c:
-                    if all(c.send_command(p) != "ERR SYNCING" for p in probes):
-                        return True
-            except KVError:
-                pass
-            time.sleep(0.1)
-        return False
+from common.ring import make_owners, node_id
+from scripts.start_cluster import (
+    ClusterError, restart_server, start_cluster, stop_cluster, stop_server, wait_synced,
+)
 
 KEY_COUNT = 250
 NEW_KEY_COUNT = 20
@@ -196,7 +146,7 @@ def run_demo(config, stop_port=None, key_count=KEY_COUNT, verbose=False, out=pri
 
             # --- 4. restart and recover ----------------------------------------------------------
             out(f"4. Restarting {victim}; it starts empty and pulls its keys from the others (SYNC) ...")
-            restart_server(running, victim_server["port"])
+            restart_server(running, victim_server["port"], quiet=True)
             synced = wait_synced(victim_server["host"], victim_server["port"], SYNC_TIMEOUT)
             check(synced, f"{victim} finished recovering within {SYNC_TIMEOUT:g} s")
             out(f"   GET directly from {victim} (no client routing, no failover):")

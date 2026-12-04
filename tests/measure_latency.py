@@ -42,13 +42,8 @@ import time
 
 from client.client import KVClient, ShardedClient
 from common.protocol import MAX_KEYS, RESP_OK
-from common.ring import node_id
+from common.ring import make_owners, node_id
 from scripts.start_cluster import start_cluster, stop_cluster
-
-try:
-    from common.ring import make_owners
-except ImportError:
-    from client.client import make_owners     # TODO(Level 4): TEMPORARY, remove when level4-server is in main
 
 HOST = "127.0.0.1"
 KEY_POOL = 200      # key'ler bu havuzda döner (256 sınırının altında); sonrakiler güncellemedir

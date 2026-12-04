@@ -30,7 +30,7 @@ import socket
 import threading
 
 from common.protocol import (
-    CMD_GET, CMD_REPL, CMD_SET, CMD_STATS, CMD_SYNC, ENCODING, ERR_FULL, ERR_UNKNOWN, ERR_VALUE,
+    CMD_GET, CMD_REPL, CMD_SET, CMD_STATS, CMD_SYNC, ENCODING, ERR_FULL, ERR_SYNCING, ERR_UNKNOWN, ERR_VALUE,
     RESP_NOT_FOUND, RESP_OK,
     LineTooLongError, encode_line, format_not_primary, format_stats, format_value,
     format_wrong_node, parse_line, read_line,
@@ -39,7 +39,7 @@ from common.config import ConfigError, load_shard_config
 from common.ring import MAX_NODES, make_owners, make_placement, node_id
 from server.replication import Replicator
 from server.store import Store
-from server.sync import pull_sync, serve_sync
+from server.sync import pull_sync, recover_from_peers, serve_sync
 
 log = logging.getLogger("server")
 
@@ -58,6 +58,7 @@ class Node:
     ports       Level 3/4: node_id -> port, for the port in ERR WRONG_NODE
     owners      Level 4 only: function key -> [owner, backup, ...]; None unless replicas >= 2
     addrs       Level 4 only: node_id -> (host, port), the REPL target of another owner
+    ready       Level 4 only: False while recovering (SET/GET -> ERR SYNCING); True otherwise
     """
 
     def __init__(self, store, role=None, replicator=None, primary=None,
@@ -71,6 +72,10 @@ class Node:
         self.ports = ports or {}
         self.owners = owners
         self.addrs = addrs or {}
+        # Level 4: False while the server is recovering after a (re)start (plan 3.6).
+        # Meanwhile SET/GET get ERR SYNCING (the client asks the other copy); REPL and STATS
+        # are served normally: the other servers send REPL as soon as they marked us alive.
+        self.ready = True
 
 
 def cluster_settings(config, host, port, placement=None, vnodes=None):
@@ -159,7 +164,10 @@ def execute_request(node, req):
             owners = node.owners(req.key)
             if node.self_id not in owners:
                 return format_wrong_node(node.ports[owners[0]])
-            # TODO(Level 4, Stufe B): while SYNCING, answer SET/GET with ERR SYNCING (needs protocol 1.3)
+            if not node.ready and req.cmd in (CMD_SET, CMD_GET):
+                # Still recovering: a GET could answer NOT_FOUND for a key that exists on the
+                # other copy, a SET could be overwritten by an older ENTRY. Send the client away.
+                return ERR_SYNCING
             if req.cmd == CMD_SET:
                 return replicated_set(node, req.key, req.value, owners)
             if req.cmd == CMD_REPL:
@@ -248,6 +256,14 @@ def handle_client(conn, addr, node):
                 break
 
             req = parse_line(line)
+            if req.ok and req.cmd == CMD_SYNC and node.owners is not None:
+                # Level 4: EVERY server answers SYNC, but sends only the keys the asking server
+                # owns (want). node_id from host + LISTENING port, spelled exactly as in the ring;
+                # the host must be written the same way in the cluster file (127.0.0.1, not localhost).
+                asker = node_id(addr[0], req.port)
+                serve_sync(conn, node.store, node.replicator, addr[0], req.port,
+                           want=lambda key: asker in node.owners(key))
+                continue
             if req.ok and req.cmd == CMD_SYNC and node.role == ROLE_PRIMARY:
                 # Multi-line answer (ENTRY ... END), written to the socket by serve_sync.
                 # addr[0] is the backup's host; the port is the one it LISTENS on (from the request).
@@ -406,7 +422,18 @@ def main():
 
     # A backup fetches the store from the primary right after it started listening
     on_ready = None
-    if args.role == ROLE_BACKUP:
+    if replication:
+        # Level 4: the store is in memory, so a (re)started server is empty. It listens first
+        # (the others connect back with REPL), pulls its keys from ALL other servers, then
+        # becomes ready. An unreachable server is skipped: with N = 2 the other copy is elsewhere.
+        node.ready = False
+
+        def on_ready():
+            result = recover_from_peers(replication["peers"], args.port, node.store)
+            node.ready = True
+            log.info("READY: %s entries from %s/%s servers", node.store.count(),
+                     sum(1 for c in result.values() if c is not None), len(result))
+    elif args.role == ROLE_BACKUP:
         def on_ready():
             sync_from_primary(node, args.port)
 

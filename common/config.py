@@ -20,14 +20,7 @@ command in the README). From another directory, pass --servers with a path.
 
 import json
 
-from common.ring import DEFAULT_VNODES
-
-try:
-    from common.ring import MAX_NODES
-except ImportError:
-    # TODO(Level 4): TEMPORARY. MAX_NODES lives in common/ring.py on Öğrenci1's level4-server branch.
-    # Delete this try/except (keep only the import) as soon as that branch is merged into main.
-    MAX_NODES = 16
+from common.ring import DEFAULT_VNODES, MAX_NODES
 
 ROLE_PRIMARY = "primary"
 ROLE_BACKUP = "backup"

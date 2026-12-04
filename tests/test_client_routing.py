@@ -23,13 +23,7 @@ from client.client import (
 )
 from common.config import ConfigError
 from common.protocol import ERR_SYNCING
-from common.ring import make_placement, node_id
-
-try:
-    from common.ring import make_owners
-except ImportError:
-    # TODO(Level 4): TEMPORARY, same as in client/client.py. Remove when level4-server is in main.
-    from client.client import make_owners
+from common.ring import make_owners, make_placement, node_id
 
 HOST = "127.0.0.1"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # repository root

@@ -5,6 +5,9 @@ Kümeyi tek komutla başlatır.
   - Level 2 (replikasyon): dosyadaki sunucuların "role" alanı var -> 1 primary + N backup
   - Level 3 (sharding):    "role" alanı yok -> her sunucu "--cluster <dosya>" ile başlar,
                            key'ler sunuculara bölünür (bkz. docs/level3_gorevler.md, 3.6)
+  - Level 4 (sharding + replikasyon): aynı dosya biçimi, "replicas": 2 ile
+                           (bkz. docs/level4_gorevler.md, 3.8). Sunucu replicas'ı dosyadan okur;
+                           --replicas verilirse dosyadakini geçersiz kılar.
 
 Çalıştırma (depo kökünden):
     python -m scripts.start_cluster                       # servers.json ya da varsayılan küme
@@ -14,11 +17,16 @@ Kümeyi tek komutla başlatır.
     python -m scripts.start_cluster --config servers_level3.json                  # sharding
     python -m scripts.start_cluster --config servers_level3.json --vnodes 10      # dosyadakini geçersiz kıl
     python -m scripts.start_cluster --config servers_level3.json --placement modn
+    python -m scripts.start_cluster --config servers_level4.json                  # Level 4
+    python -m scripts.start_cluster --config servers_level3.json --replicas 2     # aynısı, dosyayı değiştirmeden
 
 Ctrl+C ile bütün sunucular kapatılır.
 
 Diğer betikler (ör. tests/test_cluster.py) start_cluster() ve stop_cluster()
-fonksiyonlarını doğrudan kullanabilir.
+fonksiyonlarını doğrudan kullanabilir. Level 4 testleri ve ölçümleri için ayrıca:
+    stop_server(running, port)       tek sunucuyu durdurur (çökme benzetimi)
+    restart_server(running, port)    aynı komut satırıyla yeniden başlatır
+    wait_synced(host, port)          sunucu ERR SYNCING demeyi bırakana kadar bekler
 """
 
 import argparse
@@ -31,6 +39,7 @@ import time
 from client.client import KVClient, KVError
 
 from common.config import ConfigError, load_servers, load_shard_config
+from common.protocol import ERR_SYNCING
 
 # Depo kökü: betik nereden çağrılırsa çağrılsın sunucular buradan başlatılır
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -43,6 +52,7 @@ DEFAULT_SERVERS = [
 ]
 
 READY_TIMEOUT = 5.0   # saniye; bir sunucunun bağlantı kabul etmeye başlaması için
+SYNC_TIMEOUT = 15.0   # saniye; yeniden başlayan sunucunun diğerlerinden veri çekmesi için
 
 
 class ClusterError(Exception):
@@ -103,22 +113,27 @@ def load_shard_servers(path):
     return config["servers"], config["placement"], config["vnodes"]
 
 
-def write_shard_config(path, servers, placement="ring", vnodes=50):
-    """Geçici bir Level 3 yapılandırma dosyası yazar (test ve ölçüm betikleri için).
+def write_shard_config(path, servers, placement="ring", vnodes=50, replicas=None):
+    """Geçici bir Level 3/4 yapılandırma dosyası yazar (test ve ölçüm betikleri için).
 
     servers: [{"host", "port"}, ...]. Sunucular bu dosyayı --cluster ile okur.
+    replicas: None ise alan yazılmaz (Level 3 dosyası); 2 ise Level 4.
     """
-    data = {"placement": placement, "vnodes": vnodes,
-            "servers": [{"host": s["host"], "port": s["port"]} for s in servers]}
+    data = {"placement": placement, "vnodes": vnodes}
+    if replicas is not None:
+        data["replicas"] = replicas
+    data["servers"] = [{"host": s["host"], "port": s["port"]} for s in servers]
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
 
 
-def build_command(server, servers, replication, cluster_file=None, placement=None, vnodes=None):
+def build_command(server, servers, replication, cluster_file=None, placement=None, vnodes=None,
+                  replicas=None):
     """Bir sunucuyu başlatacak komut satırını üretir.
 
-    Level 2: docs/level2_gorevler.md, bölüm 2.1. Level 3 (cluster_file verilirse):
-    docs/level3_gorevler.md, bölüm 3.4; placement / vnodes dosyadakini geçersiz kılar.
+    Level 2: docs/level2_gorevler.md, bölüm 2.1. Level 3/4 (cluster_file verilirse):
+    docs/level3_gorevler.md 3.4 ve level4_gorevler.md 3.6; placement / vnodes / replicas
+    dosyadakini geçersiz kılar.
     """
     cmd = [sys.executable, "-m", "server.server", "--host", server["host"], "--port", str(server["port"])]
     if cluster_file:
@@ -127,7 +142,9 @@ def build_command(server, servers, replication, cluster_file=None, placement=Non
             cmd += ["--placement", placement]
         if vnodes is not None:
             cmd += ["--vnodes", str(vnodes)]
-        return cmd                                   # sharding: rol yok (replikasyon Level 4)
+        if replicas is not None:
+            cmd += ["--replicas", str(replicas)]
+        return cmd                                   # sharding: rol yok
     if not replication:
         return cmd                                   # rolsüz: Level 1 davranışı
 
@@ -177,7 +194,7 @@ def wait_ready(proc, host, port, timeout=READY_TIMEOUT):
 
 
 def start_cluster(servers, replication=True, log_dir=None, quiet=False,
-                  cluster_file=None, placement=None, vnodes=None):
+                  cluster_file=None, placement=None, vnodes=None, replicas=None):
     """Sunucuları başlatır ve hepsi hazır olunca [(server, proc), ...] döndürür.
 
     Level 2: önce primary, sonra backup'lar. Bir backup açılırken primary'den SYNC
@@ -209,8 +226,10 @@ def start_cluster(servers, replication=True, log_dir=None, quiet=False,
                 out = subprocess.DEVNULL
             else:
                 out = None                           # sunucu logu bu terminale akar ([port] önekiyle)
-            cmd = build_command(server, servers, replication, cluster_file, placement, vnodes)
+            cmd = build_command(server, servers, replication, cluster_file, placement, vnodes, replicas)
             proc = subprocess.Popen(cmd, cwd=REPO_ROOT, stdout=out, stderr=out)
+            if log_dir:
+                out.close()                          # çocuk süreç kendi kopyasını tutar; bizimki gereksiz
             running.append((server, proc))
             wait_ready(proc, server["host"], server["port"])
     except BaseException:
@@ -233,6 +252,104 @@ def stop_cluster(running, timeout=5.0):
 
 
 # ---------------------------------------------------------------------------
+# Level 4: tek sunucuyu durdurma, yeniden başlatma, toparlanmayı bekleme
+# ---------------------------------------------------------------------------
+
+def _find(running, port):
+    """running içinde portu verilen sunucunun sırası. Yoksa ClusterError."""
+    for i, (server, _proc) in enumerate(running):
+        if server["port"] == port:
+            return i
+    raise ClusterError(f"{port} portunda başlatılmış bir sunucu yok")
+
+
+def stop_server(running, port, timeout=5.0):
+    """Tek bir sunucuyu durdurur (çökme benzetimi). running listesi değişmez.
+
+    kill kullanılır, terminate değil: gerçek bir çökmede sunucu kapanış işi yapamaz.
+    Depo bellekte olduğu için ikisinin sonucu aynıdır (veri gider); Windows'ta zaten
+    ikisi de aynı şeyi yapar. Süreç zaten kapalıysa bir şey yapmaz.
+    """
+    _server, proc = running[_find(running, port)]
+    if proc.poll() is None:
+        proc.kill()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ClusterError(f"{port} {timeout:g} sn içinde kapanmadı")
+
+
+def restart_server(running, port, log_dir=None, quiet=False):
+    """Durdurulmuş bir sunucuyu ilk başlatıldığı komut satırıyla yeniden başlatır.
+
+    running listesinde o sunucunun süreci yenisiyle değiştirilir (stop_cluster yenisini
+    de kapatsın diye). Sunucu bağlantı kabul edene kadar bekler; toparlanmanın
+    (ERR SYNCING) bitmesini beklemez, onun için wait_synced.
+
+    log_dir verilirse çıktı <port>.log dosyasının SONUNA eklenir: ilk çalışmanın logu
+    (çökmeden önceki kısım) kaybolmasın.
+    """
+    i = _find(running, port)
+    server, old = running[i]
+    if old.poll() is None:
+        raise ClusterError(f"{addr(server)} hâlâ çalışıyor; önce stop_server")
+    if port_in_use(server["host"], port):
+        raise ClusterError(f"{addr(server)} başka bir program tarafından kullanılıyor")
+    if log_dir:
+        out = open(os.path.join(log_dir, f"{port}.log"), "a", encoding="utf-8")
+    elif quiet:
+        out = subprocess.DEVNULL
+    else:
+        out = None
+    # old.args: ilk Popen'a verilen komut satırı; aynı --cluster / --replicas / --vnodes ile açılır
+    proc = subprocess.Popen(old.args, cwd=REPO_ROOT, stdout=out, stderr=out)
+    if log_dir:
+        out.close()                                  # çocuk süreç kendi kopyasını tutar
+    running[i] = (server, proc)
+    try:
+        wait_ready(proc, server["host"], port)
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise
+    return proc
+
+
+def wait_synced(host, port, timeout=SYNC_TIMEOUT, probes=64):
+    """Sunucu toparlanmayı bitirene kadar bekler. Bitti ise True, süre dolarsa False.
+
+    Toparlanma sürerken sunucu, SAHİBİ olduğu key'ler için SET/GET'e ERR SYNCING der
+    (sahibi olmadığı key'e ise hemen ERR WRONG_NODE). Bu yüzden sahibi olduğu bir key
+    bulunana kadar "probe0", "probe1", ... denenir; ring'i bilmek gerekmez.
+    N = 2 ve 3 sunucuyla her sunucu key'lerin ~2/3'ünün sahibidir, ilk birkaç deneme yeter.
+
+    Sunucu sahibi olduğu bir key için ERR SYNCING dışında bir şey (NOT_FOUND, VALUE ...)
+    döndürünce toparlanma bitmiştir. probes kadar key'in hiçbirinin sahibi değilse
+    (çok büyük küme) ya da Level 1–3 sunucusuysa, ERR SYNCING hiç görülmediği için True.
+    """
+    deadline = time.monotonic() + timeout
+    n = 0
+    while time.monotonic() < deadline:
+        try:
+            with KVClient(host, port, timeout=0.5) as c:
+                while n < probes:
+                    response = c.send_command(f"GET probe{n}")
+                    if response == ERR_SYNCING:
+                        break                        # sahibi olduğu key, henüz hazır değil
+                    if response.startswith("ERR WRONG_NODE"):
+                        n += 1                       # bu key'in sahibi değil, sonrakine bak
+                        continue
+                    return True                      # sahibi ve cevap verdi: toparlanma bitti
+                else:
+                    return True                      # hiç ERR SYNCING görülmedi
+        except KVError:
+            pass                                     # henüz dinlemiyor ya da bağlantı koptu
+        time.sleep(0.1)
+    return False
+
+
+# ---------------------------------------------------------------------------
 # Komut satırı
 # ---------------------------------------------------------------------------
 
@@ -248,11 +365,16 @@ def main():
                         help="yalnızca Level 3 dosyasıyla: dosyadaki yerleştirmeyi geçersiz kıl")
     parser.add_argument("--vnodes", type=int, default=None,
                         help="yalnızca Level 3 dosyasıyla: dosyadaki sanal düğüm sayısını geçersiz kıl")
+    parser.add_argument("--replicas", type=int, default=None,
+                        help="yalnızca Level 3/4 dosyasıyla: her key'in kopya sayısı (Level 4: 2)")
     args = parser.parse_args()
     replication = args.replication == "on"
     sharding = os.path.exists(args.config) and is_shard_file(args.config)
-    if not sharding and (args.placement or args.vnodes is not None):
-        parser.error("--placement / --vnodes yalnızca Level 3 yapılandırma dosyasıyla (role alanı olmayan) kullanılır")
+    if not sharding and (args.placement or args.vnodes is not None or args.replicas is not None):
+        parser.error("--placement / --vnodes / --replicas yalnızca Level 3/4 yapılandırma dosyasıyla "
+                     "(role alanı olmayan) kullanılır")
+    if args.replicas is not None and args.replicas < 1:
+        parser.error("--replicas en az 1 olmalı")
     if args.vnodes is not None and args.vnodes < 1:
         parser.error("--vnodes en az 1 olmalı")
 
@@ -262,9 +384,11 @@ def main():
             placement = args.placement or placement
             vnodes = vnodes if args.vnodes is None else args.vnodes
             print(f"Yapılandırma: {args.config} (sharding: {placement}"
-                  + (f", {vnodes} sanal düğüm" if placement == "ring" else "") + ")")
+                  + (f", {vnodes} sanal düğüm" if placement == "ring" else "")
+                  + (f", {args.replicas} kopya" if args.replicas is not None else "") + ")")
             running = start_cluster(servers, log_dir=args.log_dir, cluster_file=args.config,
-                                    placement=args.placement, vnodes=args.vnodes)
+                                    placement=args.placement, vnodes=args.vnodes,
+                                    replicas=args.replicas)
             replication = False
         else:
             servers, from_file = load_config(args.config)

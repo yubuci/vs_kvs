@@ -451,3 +451,79 @@ Her madde: **problem** → nasıl fark edildi → çözüm / karar.
 17. **Mutasyon denemesinin bulduğu gereksiz kontrol:** sunucudaki `replicas` üst sınır kontrolü silinince
     hiçbir test kırılmadı, çünkü `make_owners` aynı hatayı veriyor; kontrol yalnızca daha açık mesaj için.
     Ders: kırılmayan mutasyon her zaman eksik test demek değildir. (Öğrenci1, 29.11)
+
+## 2026-12-04 (Öğrenci3, Level 4: toparlanma, entegrasyon testleri, ölçümler)
+
+**Yapılanlar**
+
+- `server/sync.py`: `serve_sync(..., want=...)` yalnızca isteyen sunucunun sahibi olduğu key'leri
+  gönderiyor (yoksa yeniden başlayan sunucu başkalarının key'leriyle dolardı); `recover_from_peers`
+  diğer bütün sunuculardan **paralel** çekiyor (Windows'ta kapalı eş başına ~2 sn kazanç). Dönüş
+  `{eş: sayı | None}`: `None` = ulaşılamadı, `0` = o eşte bana ait key yoktu.
+- `scripts/start_cluster.py`: `stop_server` (kill, çökme benzetimi), `restart_server` (aynı komut
+  satırı, log'a ekler), `wait_synced` (`ERR SYNCING` bitene kadar; `probe0, probe1, ...` ile sahibi
+  olduğu bir key'i kendisi bulur), `--replicas`.
+- `server/server.py` (Öğrenci1'in `TODO(Level 4, Stufe B)` yeri, ekip onayıyla): `ready` bayrağı,
+  toparlanırken `SET`/`GET` → `ERR SYNCING`, `SYNC`'e `want` ile cevap, açılışta `recover_from_peers`.
+  Öğrenci2'nin geçici `make_owners`/`MAX_NODES`/yardımcı kopyaları kaldırıldı (level4-server main'de).
+- `tests/test_replicated_cluster.py` (14 test, gerçek 3 sunucu): her key tam iki sahipte, `STATS`
+  tahminle birebir, tek arızada 0 kayıp, iki arızada tam olarak tahmin edilen key'ler kayıp, 600 key
+  yazınca reddedilenler tam tahmin edilenler ve hiçbir yerde kalmıyor, toparlanma, Lamport, sırayla
+  çöküp dönme, `replicas = 1` Level 3 gibi. Mutasyon denemesi (5/5 yakalandı): yedeğe REPL yok, Lamport
+  saati güncellenmiyor, `want` süzgeci yok, geri alma yok, toparlanma yok.
+- `tests/measure_availability.py` (yeni), `tests/measure_first_full.py --replicas`, `plot_figures.py`:
+  `abb_verfuegbarkeit` (yeni) ve `abb_erstes_err_full` iki seriyle (1 ve 2 kopya).
+
+**Ölçüm 1: erişilebilirlik** (Windows 11 ve Linux; portlar 5000–5002; tahmin 10.000 key, ölçüm
+250 key, her senaryo taze küme; tahmin = ölçüm **24/24**, aynı key'ler)
+
+| Düzen | replicas | 1 sunucu kapalı (ort. / en kötü) | 2 sunucu kapalı (ort. / en kötü) |
+|---|---|---|---|
+| modN | 1 | %33,3 / %33,5 | %66,7 / %67,0 |
+| modN | 2 | **%0** / %0 | %33,3 / %33,5 |
+| vnode 1 | 1 | %33,3 / %48,8 | %66,7 / %91,5 |
+| vnode 1 | 2 | **%0** / %0 | %33,3 / %48,8 |
+| vnode 10 | 1 | %33,3 / %43,5 | %66,7 / %77,3 |
+| vnode 10 | 2 | **%0** / %0 | %33,3 / %45,4 |
+| vnode 50 | 1 | %33,3 / %36,2 | %66,7 / %68,8 |
+| vnode 50 | 2 | **%0** / %0 | %33,3 / %37,3 |
+| vnode 200 | 1 | %33,3 / %34,8 | %66,7 / %69,6 |
+| vnode 200 | 2 | **%0** / %0 | %33,3 / %34,8 |
+
+Gerçek kümede (250 key, vnode 50): tek arızada kayıp 92 / 77 / 81 → **0 / 0 / 0**; iki arızada
+169 / 173 / 158 → 80 / 88 / 82.
+
+Yorum: ortalama her düzende aynı (1/3, 2/3), çünkü her key eşit olasılıkla her sunucuda; vnode
+yalnızca **en kötü durumu** belirliyor (vnode 1: tek bir sunucu key'lerin %49'unu tutuyor). N = 2
+tek arızayı tamamen karşılıyor, iki arızada kayıp Level 3'ün tek arızadaki kaybına eşit.
+
+**Ölçüm 2: ilk `ERR FULL`** (Windows 11; 5 key kümesi; tahmin = ölçüm **50/50**; Linux ile aynı)
+
+| Düzen | 1 kopya (Level 3) | 2 kopya (Level 4) | 250 key sığdı (Level 4) |
+|---|---|---|---|
+| modN | 742 (706–761) | **369** (363–373) | 5/5 |
+| vnode 1 | 539 (488–561) | **279** (271–290) | 5/5 |
+| vnode 10 | 577 (532–651) | **283** (276–291) | 5/5 |
+| vnode 50 | 728 (688–748) | **366** (353–380) | 5/5 |
+| vnode 200 | 722 (688–744) | **365** (338–385) | 5/5 |
+
+Üst sınır 768 → 384. vnode 50 sınırın %95'ine ulaşıyor, vnode 1/10 yalnızca ~%73'üne. Level 3
+tablosu 25.11'deki ölçümle birebir aynı: `measure_first_full`'daki değişiklik eski davranışı bozmadı.
+
+**Windows'ta görülen**
+
+- `test_replicated_cluster`'ın 3 testi Windows'ta `KVTimeout` verdi, Linux'ta geçti. Sebep: sahip
+  kapalıyken gelen **ilk** `SET`, sunucunun kapalı sahibe REPL denemesini bekliyor; Windows kapalı
+  portu hemen reddetmediği için bu Replicator'ın 1 sn'lik timeout'unu dolduruyor, test client'ı da
+  1 sn bekliyordu. Sonraki yazmalar beklemez (eş "behind"). → testte timeout 5 sn. Sistem hatası değil,
+  bilinen sınır: **bir çöküşten sonraki ilk yazma ~1 sn gecikir**.
+- VS Code'da açık kalan eski sekme, diskte güncellenen test dosyasının üstüne kaydedildi (Level 2'deki
+  `notlar.md` olayının aynısı). → dosya değişirken ilgili sekmeler kaydedilmeden kapatılıyor.
+
+**Rapor için**
+
+- Evaluation (5): iki tablo + `abb_verfuegbarkeit`, `abb_erstes_err_full`. Ana cümle: tek arızada
+  kayıp %33 → %0, bedeli kapasitenin yarıya inmesi (728 → 366).
+- Probleme (6): "ilk yazma ~1 sn" ve paralel toparlanma (Windows'un bağlantı reddi davranışı).
+- Fazit (8): N = 2 yalnızca tek arızaya dayanır; arıza tespiti olmadığı için geride kalan eş fark
+  edilmez (Level 5).

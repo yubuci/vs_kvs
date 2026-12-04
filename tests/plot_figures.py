@@ -1,11 +1,13 @@
 """
-Rapor grafikleri (Almanca etiketler): Level 2 gecikme, Level 3 yer değiştirme, dağılım, ilk ERR FULL.
+Rapor grafikleri (Almanca etiketler): Level 2 gecikme, Level 3 yer değiştirme, dağılım,
+ilk ERR FULL (Level 3 ve 4), Level 4 erişilebilirlik.
 
 Sistemin kendisi dış kütüphane kullanmaz; bu betik YALNIZCA rapor için matplotlib ister:
     pip install matplotlib
 
-Level 3 verileri burada yeniden hesaplanır (yerleştirme deterministik; Windows ve Linux'ta
-birebir aynı sonuç, bkz. notlar.md 2026-11-25). Level 2 gecikme verileri makineye bağlı
+Level 3 ve 4 verileri burada yeniden hesaplanır (yerleştirme deterministik; Windows ve Linux'ta
+birebir aynı sonuç, bkz. notlar.md 2026-11-25; gerçek sunucularla ölçüm tahminle her seferinde
+aynı çıktı: measure_first_full --replicas 1 2, measure_availability). Level 2 gecikme verileri makineye bağlı
 olduğu için Windows ölçümünden sabit değer olarak alınır (notlar.md, 2026-11-20).
 
 Çalıştırma (depo kökünden):
@@ -21,11 +23,12 @@ import matplotlib
 
 matplotlib.use("Agg")                     # pencere açmadan dosyaya çiz
 import matplotlib.pyplot as plt          # noqa: E402
-from matplotlib.ticker import FuncFormatter, PercentFormatter  # noqa: E402
+from matplotlib.ticker import FuncFormatter  # noqa: E402
 
-from tests.measure_first_full import key_stream, nodes_for, predict  # noqa: E402
+from tests.measure_availability import lost_keys, scenarios  # noqa: E402
+from tests.measure_first_full import key_stream, nodes_for, predict_owners  # noqa: E402
 from tests.measure_rebalance import distribution, make_keys, make_nodes, movement  # noqa: E402
-from common.ring import make_placement   # noqa: E402
+from common.ring import make_owners   # noqa: E402
 
 # --- Görünüm (dataviz referans paleti, açık mod; slot 1-2 doğrulandı) -------------------------
 SERIES_1 = "#2a78d6"     # mavi
@@ -148,41 +151,77 @@ def fig_distribution(out, keys):
     save(fig, out, "abb_verteilung")
 
 
-# --- Abbildung 3: erstes ERR FULL --------------------------------------------------------------
+# --- Abbildung 3: erstes ERR FULL, Level 3 (1 Kopie) und Level 4 (2 Kopien) ------------------
+
+def first_full_stats(mode, v, replicas):
+    """Median, Minimum, Maximum des ersten ERR FULL über KEY_SETS Schlüsselmengen (Ports 5000-5002)."""
+    owners = make_owners(mode, nodes_for(5000), replicas, v)
+    firsts = [predict_owners(owners, key_stream(ks), 0)[0] for ks in range(KEY_SETS)]
+    return statistics.median(firsts), min(firsts), max(firsts)
+
 
 def fig_first_full(out):
-    labels, med, lo, hi, fits = [], [], [], [], []
-    for label, mode, v in CONFIGS:
-        place = make_placement(mode, nodes_for(5000), v)
-        res = [predict(place, key_stream(ks)) for ks in range(KEY_SETS)]
-        firsts = [r[0] for r in res]
-        labels.append(label)
-        med.append(statistics.median(firsts))
-        lo.append(min(firsts))
-        hi.append(max(firsts))
-        fits.append(sum(1 for r in res if r[1] == 0))
-
-    fig, ax = plt.subplots(figsize=(7.2, 3.8))
+    labels = [label for label, _m, _v in CONFIGS]
     xs = list(range(len(labels)))
-    for x, a, b in zip(xs, lo, hi):
-        range_bar(ax, x, a, b, color=SERIES_1)
-    ax.scatter(xs, med, s=46, color=SERIES_1, zorder=4, edgecolor=SURFACE, linewidth=1.5)
-    for x, m, f in zip(xs, med, fits):
-        ax.text(x + 0.12, m, f"{m:.0f}", va="center", color=INK, fontsize=9)
-        ax.text(x, 405, f"600 passen:\n{f}/{KEY_SETS}", ha="center", va="bottom", color=INK_2, fontsize=8)
-    ax.axhline(768, color=INK_2, linestyle=(0, (4, 3)), linewidth=1)
-    ax.text(len(labels) - 0.5, 771, "theoretische Obergrenze 3 × 256 = 768", ha="right", va="bottom",
-            color=INK_2, fontsize=8.5)
-    ax.axhline(600, color=SERIES_2, linestyle=(0, (1, 2)), linewidth=1.2)
-    ax.text(-0.45, 603, "Demo: 600 Schlüssel", ha="left", va="bottom", color=INK_2, fontsize=8.5)
+    series = [(1, SERIES_1, "1 Kopie (Level 3)", -0.17), (2, SERIES_2, "2 Kopien (Level 4)", 0.17)]
+
+    fig, ax = plt.subplots(figsize=(7.2, 4.2))
+    for replicas, color, name, dx in series:
+        stats = [first_full_stats(mode, v, replicas) for _l, mode, v in CONFIGS]
+        px = [x + dx for x in xs]
+        for x, (_m, lo, hi) in zip(px, stats):
+            range_bar(ax, x, lo, hi, color=color)
+        ax.scatter(px, [s[0] for s in stats], s=46, color=color, zorder=4, edgecolor=SURFACE,
+                   linewidth=1.5, label=name)
+        for x, (m, _lo, _hi) in zip(px, stats):
+            ax.text(x + 0.12, m, f"{m:.0f}", ha="left", va="center", color=INK, fontsize=8.5)
+    for limit, text in ((768, "Obergrenze 1 Kopie: 3 × 256 = 768"), (384, "Obergrenze 2 Kopien: 3 × 256 / 2 = 384")):
+        ax.axhline(limit, color=INK_2, linestyle=(0, (4, 3)), linewidth=1)
+        ax.text(1.5, limit + 5, text, ha="center", va="bottom", color=INK_2, fontsize=8.5)
     ax.set_xticks(xs, labels)
     ax.set_xlim(-0.5, len(labels) - 0.5)
-    ax.set_ylim(400, 800)
+    ax.set_ylim(200, 830)
     ax.set_ylabel("Schlüssel bis zum ersten ERR FULL")
     ax.set_title("Erstes ERR FULL bei 3 Knoten (je 256 Einträge)")
+    ax.legend(loc="lower right")
     fig.text(0, -0.05, f"Ports 5000–5002; Punkt: Median, Linie: Spannweite über {KEY_SETS} Schlüsselmengen. "
-             "Messung auf echten Servern = Vorhersage (25/25).", color=INK_2, fontsize=8)
+             "Messung auf echten Servern = Vorhersage (50/50).", color=INK_2, fontsize=8)
     save(fig, out, "abb_erstes_err_full")
+
+
+# --- Abbildung 5: Verfügbarkeit bei Knotenausfall (Level 3 vs. Level 4) ------------------------
+
+def fig_availability(out, keys):
+    """Anteil nicht lesbarer Schlüssel, wenn 1 bzw. 2 der 3 Knoten ausfallen (Ring, 50 VN)."""
+    nodes = nodes_for(5000)
+    groups = [1, 2]                                   # ausgefallene Knoten
+    series = [(1, SERIES_1, "1 Kopie (Level 3)"), (2, SERIES_2, "2 Kopien (Level 4)")]
+    w = 0.34
+    fig, ax = plt.subplots(figsize=(6.4, 3.6))
+    for k, (replicas, color, name) in enumerate(series):
+        owners = make_owners("ring", nodes, replicas, 50)
+        dx = (k - 0.5) * (w + 0.04)
+        for g in groups:
+            fr = [len(lost_keys(owners, keys, down)) / len(keys)
+                  for down in scenarios(nodes) if len(down) == g]
+            mean = statistics.fmean(fr)
+            x = g + dx
+            ax.bar(x, mean, w, color=color, zorder=2, label=name if g == 1 else None)
+            if max(fr) > 0:
+                range_bar(ax, x, min(fr), max(fr))
+            ax.text(x, max(fr) + 0.015, de_num(mean * 100, 1) + " %", ha="center", va="bottom",
+                    color=INK, fontsize=8.5)
+    ax.set_xticks(groups, ["1 von 3 Knoten ausgefallen", "2 von 3 Knoten ausgefallen"])
+    ax.set_ylim(0, 0.8)
+    ax.yaxis.set_major_formatter(de_pct())
+    ax.set_ylabel("nicht lesbare Schlüssel")
+    ax.set_title("Verfügbarkeit bei Knotenausfall")
+    ax.legend(loc="upper left")
+    n = f"{len(keys):,}".replace(",", ".")            # 10.000 (deutsche Tausendertrennung)
+    fig.text(0, -0.08, f"Ring, 50 VN, Ports 5000–5002; {n} Schlüssel (Vorhersage). Balken: Mittel über alle "
+             "Ausfallkombinationen, Linie: Spannweite.\nMessung auf echten Servern (250 Schlüssel) = Vorhersage "
+             "in allen Szenarien.", color=INK_2, fontsize=8)
+    save(fig, out, "abb_verfuegbarkeit")
 
 
 # --- Abbildung 4: Latenz (Level 2) -------------------------------------------------------------
@@ -231,6 +270,7 @@ def main():
     fig_distribution(args.out, keys)
     fig_first_full(args.out)
     fig_latency(args.out)
+    fig_availability(args.out, [f"k{i}" for i in range(10000)])
 
 
 if __name__ == "__main__":
