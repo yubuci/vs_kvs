@@ -615,3 +615,91 @@ Gerçek ölçüm (`measure_election.py`, Aşama B) buna ağ gecikmesi kadar ekle
 
 **Sırada (Öğrenci2, Aşama B):** Öğrenci1'in kancası gelince client'ta `LEADER`,
 `tests/measure_election.py`, `scripts/demo_level5.py`.
+
+
+
+## 2026-12-05 (Öğrenci1, Level 5: heartbeat ve sunucu kancaları, Aşama A + ölçüm)
+
+Hedef: Level 4'te bir sunucu çökünce sistem bunu fark etmiyor. Level 5'in ilk parçası arıza tespiti (heartbeat). Bunun yanında `server.py`'de üç modülü (heartbeat, seçim, view) birbirine bağlayan kancalar kuruldu. İş 04.12'de, protokol 1.4 ve seçim henüz yokken geçici yedeklerle başladı. 05.12'de Öğrenci2'nin protokol 1.4'ü ve `election.py`'si main'e girince yedekler kaldırıldı ve kod doğrudan onların üzerine kuruldu (aşağıda "Öğrenci2'nin işiyle birleştirme").
+
+### server/heartbeat.py: FailureDetector (plan 3.4)
+- Her eşe 0,5 sn'de bir `PING <kendi portum>` gönderiyor. Üst üste 3 cevapsız PING gelirse eş "down" sayılıyor, tek bir `PONG` gelirse yeniden "up" oluyor. `on_change(peer, up)` yalnızca durum **değişince** çağrılıyor.
+- **Her eş için ayrı thread.** Tek thread olsaydı, ölü bir eşin 0,3 sn'lik timeout'u diğer eşlerin PING'lerini geciktirirdi. Testte doğrulandı: susan eşin yanında sağlam eşe giden PING'ler yavaşlamıyor.
+- **Ritim sabit.** 0,3 sn süren bir PING'den sonra yalnızca 0,2 sn bekleniyor. Yani aralık, iki PING'in başlangıcı arasındaki süre.
+- Bağlantı turlar arasında açık kalıyor (Level 1'deki `KVClient` yeniden kullanıldı). Hata olunca kapatılıyor, sonraki tur yeniden bağlanıyor.
+- **Bağlanma süresi kısa (0,3 sn).** Windows kapalı bir porta bağlanma denemesini ancak ~2 sn sonra reddediyor. Kısa timeout bunu sınırlıyor.
+- **Yalnızca `PONG` başarı sayılıyor.** Level 4 sunucusu PING'e `ERR UNKNOWN` der; bu da kaçırılmış PING sayılıyor, çünkü öyle bir sunucu kendini onarmaya katılmıyor.
+- **Başlangıçta bütün eşler "up".** Aksi hâlde açılışta herkes herkesi "down" görür ve leader boşuna view değiştirirdi.
+- `on_change` kilidin **dışında** çağrılıyor. Callback'teki bir hata loglanıyor ama heartbeat'i durdurmuyor.
+- `last_change` `time.time()` döndürüyor, `monotonic` değil. Ölçüm betiği başka bir süreçte çalışıyor ve iki süreç ancak duvar saatini karşılaştırabilir.
+
+### server/server.py: Level 5 kancaları (plan 3.7, Aşama A)
+- **Kanca sahiplik kontrolünden önce çalışıyor.** `PING`, `VOTE`, `LEAD`, `VIEW`, `LEADER` mesajlarının key'i yok. Aynı nedenle SYNCING kontrolünden de önce çalışıyor: toparlanan bir sunucu PING'e cevap vermeseydi diğerlerine ölü görünürdü.
+- `PING` → `PONG` doğrudan `server.py`'de cevaplanıyor. `VOTE`/`LEAD`/`LEADER` mesajları `node.election.handle(req)`'e, `VIEW` mesajı `node.views.handle_view(req)`'e gidiyor. `server.py` yalnızca iletiyor, mantık modüllerde.
+- **Self-healing kapalıysa hiçbir şey değişmiyor.** PING ve diğerleri Level 4'teki gibi `ERR UNKNOWN` alıyor, PING atılmıyor, seçim yok. Eski 419 testin hepsi değişmeden geçti.
+- **`SelfHealing` sınıfı** üç modülü oluşturuyor, bağlıyor, başlatıp durduruyor:
+  - Detector bir değişiklik bildirdiğinde, biz leader isek `views.propose(canlı portlar + kendim, term)` çağrılıyor.
+  - Election "yeni leader biziz" dediğinde hemen bir kez `propose` çağrılıyor.
+- **Geri çağırmalar işi yalnızca bir kuyruğa koyuyor, tek bir worker thread çalıştırıyor.** Böylece PING thread'leri `propose`'un ağ işini beklemiyor ve view önerileri olayların sırasıyla yapılıyor. Başarısız bir `propose` sonrakileri durdurmuyor (testi var).
+- **Sahiplik view'a bağlandı:** `node.owners = views.owners`. Bu tek satırla hem `WRONG_NODE` hem de SYNC'in `want` filtresi view'ı izliyor (plan 3.1: "diğerleri SYNC'e doğru want ile cevap verir").
+- **`--self-healing` seçeneği** dosyadaki `"self_healing"` alanını geçersiz kılıyor (`--replicas` gibi). Bunu ekledik çünkü `load_shard_config` alanı henüz okumuyor (Öğrenci2) ve ölçüm ile testler beklemeden çalışabilmeli. Self-healing yalnızca `replicas >= 2` ile geçerli; aksi hâlde sunucu çıkış kodu 2 ile başlamıyor.
+
+### Öğrenci2'nin işiyle birleştirme (05.12)
+- **Protokol 1.4:** `parse_line` artık PING/VOTE/LEAD/VIEW/LEADER mesajlarını ayrıştırıyor. Benim geçici `parse_request` yedeğim ve `PROTOCOL_14` bayrağı silindi; sabitler (`CMD_PING`, `RESP_PONG`, ...) ve `format_ping` doğrudan `common/protocol.py`'den geliyor.
+- **`election.py`:** Arayüz plandaki ile birebir aynı (`Election(my_port, peers, on_leader_change)`, `handle`, `is_leader`, `term`, `start`, `stop`). Bu yüzden `server.py`'de değişen tek şey yer tutucunun (`PendingElection`) silinmesi oldu.
+- **Yapılandırma:** `servers_level5.json` içindeki `"self_healing": true` artık okunuyor. Ölçüm betiği ve süreç testi bu alanı kullanıyor. `--self-healing` seçeneği yalnızca dosyayı geçersiz kılmak için duruyor.
+- **Self-healing kapalı bir Level 4 sunucusu:** PING artık ayrıştırılıyor, ama kanca kapalı olduğu için istek en sondaki `ERR UNKNOWN`'a düşüyor. Yani davranış Level 4'teki gibi aynı kaldı; testi var.
+- **Kalan tek yer tutucu `PendingViews`:** Öğrenci3'ün `repair.py`'si gelince kendiliğinden devreden çıkacak. `_optional` yalnızca dosyanın hiç olmamasını tolere ediyor.
+
+### Uçtan uca deneme (3 gerçek sunucu, `self_healing: true`, 05.12)
+- **Açılış:** 2 sn içinde tek bir leader seçildi (5602, term 1); üç sunucu da `LEADER 1 5602` dedi. Leader olan sunucu hemen `propose([5600, 5601, 5602], 1)` çağırdı.
+- **Leader 5602 öldürüldü (`kill -9`):**
+  - 5600 ve 5601 onu aynı milisaniyede "down" gördü.
+  - Aynı saniyede 5601 term 2'de leader oldu.
+  - Yeni leader `propose([5600, 5601], 2)` çağırdı.
+- **5602 yeniden başlatıldı:** iki sunucu da 5 sn içinde onu "up" gördü ve leader `propose([5600, 5601, 5602], 2)` çağırdı.
+- **Öğrenci3 için not:**
+  - `propose` aynı üyelik için arka arkaya iki kez çağrılabiliyor. Biri "yeni leader biziz" olayından, biri detector'ın "down" olayından geliyor; ikisi aynı anda oluyor.
+  - Üyelik değişmediyse `ViewManager.propose`'un bunu yok sayması (yeni `view_id` üretmemesi) iyi olur.
+  - Ayrıca yeniden başlayan bir sunucunun term'i 0. Leader'ın `LEAD`'ini görünce follower oluyor; bunu Öğrenci2'nin seçimi zaten sağlıyor.
+
+### Testler
+- `tests/test_heartbeat.py`, 13 test:
+  - Sayma kuralları elle: 3 hata → bir kez down; 2 hata + 1 cevap → sayaç sıfırlanıyor; geri gelince bir kez up.
+  - Sahte eşlerle: cevap veren eş up kalıyor; susan eş 2–4 aralık içinde down oluyor; kapanıp açılan eş down, sonra up; `ERR UNKNOWN` cevabı kaçırılmış PING sayılıyor; eşler birbirini geciktirmiyor; `stop()` thread'leri bitiriyor.
+- `tests/test_server.py`, 14 yeni test:
+  - Self-healing kapalıyken her şey Level 4.
+  - PING/PONG ve bozuk PING.
+  - Mesajların modüllere iletilmesi; kancanın sahiplik ve SYNCING kontrolünden önce çalışması.
+  - Sahipliğin view'ı izlemesi; yer tutucuların Level 4 ile aynı davranması.
+  - Bağlantılar: leader → propose, follower → yok, yeni leader → bir kez; sıra korunuyor; hata sonrası devam.
+  - Gerçek bir `--self-healing` sunucu süreci öldürülünce detector onu "down" görüyor.
+  - Hatalı komut satırı birleşimleri.
+- Benim işimle toplam 446 test vardı. Öğrenci2'nin işiyle birleştirince 523 test oldu (Linux 46 sn). Zamanlamalı heartbeat testleri 5 tekrarın 5'inde geçti.
+- Birleştirmede yer tutucu testi değiştirildi. Artık gerçek `Election` kanca üzerinden cevap veriyor: `LEADER NONE 0` → `VOTE 1 5001` → `VOTE_OK 1`; aynı term'de ikinci oy `VOTE_NO 1`; `LEAD 1 5001` → `OK 1`; ardından `LEADER 1 5001`.
+- Bozma denemesi (mutasyon): 16 değişiklikten 15'i yakalandı.
+  - Yakalanmayan tek değişiklik, "self-healing kapalıyken de PING'i ayrıştır" idi. Bu eşdeğer bir değişiklik: istek yine en sonda `ERR UNKNOWN` alıyor, dışarıdan bakınca davranış aynı.
+  - Bir denemede worker thread ölünce test takılıp kaldı. `wait_idle`'a süre sınırı eklendi, artık takılmak yerine hata veriyor.
+- **Ders:** Önce sunucuyu süreç içinde `serve()`'i durdurarak "çökertmeye" çalıştık. Bu yetmedi, çünkü yalnızca dinleyen soket kapanıyor; açık PING bağlantısına cevap verilmeye devam ediyor. Gerçek çökmeyi yalnızca süreci öldürmek (`kill`) taklit ediyor. Test bu yüzden gerçek bir sunucu süreci kullanıyor.
+
+### Ölçüm: tests/measure_detection.py (Linux; Windows'ta tekrarlanacak)
+- Düzenek: 3 gerçek sunucu `--self-healing` ile çalışıyor. Bir sunucu öldürülüyor (`kill`). Diğer ikisinin logundaki "down" anı ile öldürme anı arasındaki süre ölçülüyor. 10 tekrarda kurban sırayla değişiyor, her öldürmede iki gözlemci olduğu için 20 değer çıkıyor.
+- **Beklenen (bizim hesabımız):** en az 2 × 0,5 = 1,0 sn, en çok 3 × 0,5 + 0,3 = 1,8 sn. Planda ~1,5–2 sn yazıyordu; plan son PING'in timeout'unu her zaman ekliyor. Linux'ta çökmüş bir süreç bağlantıyı **hemen** reddettiği için timeout beklenmiyor.
+- **Sonuç (04.12, seçim yokken):** medyan 1,18 sn, en az 1,03, en çok 1,45 sn. 20 değerin hepsi beklenen aralıkta.
+- **Sonuç (05.12, gerçek seçim de çalışırken):** medyan 1,29 sn, en az 1,03, en çok 1,47 sn. 20 değerin 20'si aralıkta. Seçim mesajları tespiti yavaşlatmadı.
+- **Ölçüm hatası bulundu ve düzeltildi.** İlk sürümde değerler yalnızca ~1,0 ve ~1,5 sn çıkıyordu. Sebep: betik her turdan önce tam 1,0 sn bekliyordu, önceki turu bitiren "up" olayı da bir PING anında oluyordu. Öldürme anı böylece PING ritmine kilitleniyordu. Bekleme rastgele yapıldı (1,0–1,5 sn), değerler aralığa yayıldı.
+- **Yanlış alarm:** 300 client 60 sn boyunca sunuculara istek gönderdi (~19.000–20.700 istek/sn, iki ayrı çalıştırmada 1,14 ve 1,24 milyon istek). İki çalıştırmada da hiç "down" görülmedi (0 yanlış alarm).
+- **Windows'ta beklenti:** üst sınıra (1,8 sn) daha yakın değerler, çünkü kapalı porta bağlanma reddedilmiyor, 0,3 sn timeout'a takılıyor.
+
+### Rapor notu (Öğrenci1, sonra yazılacak)
+- Failure detector kesin değil, bir "şüphe": yavaş bir sunucu ile çökmüş sunucu dışarıdan aynı görünüyor.
+- Denge: aralık × kaçırma sayısı küçülürse tespit hızlanır ama yanlış alarm artar. Bizde 0,5 × 3.
+- Windows'ta kısa bağlanma süresinin gerekçesi.
+- Ölçümdeki faz kilidi hatası (Probleme bölümü için iyi bir örnek).
+
+### Açık (Aşama B)
+- **Öğrenci3:** `repair.py` (`ViewManager`). Gelince `PendingViews` silinecek ve gerçek view ile entegrasyon denenecek (view değişince sahiplik, onarım, yeniden katılma).
+- **Öğrenci1:**
+  - `measure_detection`'ı Windows'ta çalıştırmak.
+  - `repair.py` gelince uçtan uca deneme ve `server.py`'deki son `TODO(Level 5)`.
+  - Rapor notu.
