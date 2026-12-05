@@ -19,9 +19,10 @@ from common.protocol import (
 )
 from common.config import ConfigError, load_shard_config
 from common.ring import HashRing, modn_node_for
+from server.heartbeat import FailureDetector
 from server.server import (
-    ROLE_BACKUP, ROLE_PRIMARY, Node, cluster_settings, execute, handle_client,
-    parse_addr, parse_peers, replica_settings, serve,
+    ROLE_BACKUP, ROLE_PRIMARY, Node, PendingViews, SelfHealing, cluster_settings,
+    execute, handle_client, parse_addr, parse_peers, replica_settings, serve,
 )
 from server.store import Store
 
@@ -556,6 +557,268 @@ class TestReplicasKomutSatiri(unittest.TestCase):
             self.assertEqual(r.returncode, 2, value)
         r = self.run_server("--port", "5000", "--replicas", "2")  # without --cluster
         self.assertEqual(r.returncode, 2)
+
+
+# ---------------------------------------------------------------------------------------------
+# Level 5: hook for the self-healing messages and the wiring of the three modules
+# ---------------------------------------------------------------------------------------------
+
+class FakeDetector:
+    """Stands in for FailureDetector: alive() is set by the test, on_change is called by hand."""
+
+    def __init__(self, my_port, peers, on_change):
+        self.my_port, self.peers, self.on_change = my_port, list(peers), on_change
+        self.up = set(self.peers)
+        self.events = []
+
+    def alive(self):
+        return set(self.up)
+
+    def start(self):
+        self.events.append("detector.start")
+
+    def stop(self):
+        self.events.append("detector.stop")
+
+
+class FakeElection:
+    """Stands in for Election (Öğrenci2): records handle() calls, leadership set by the test."""
+
+    def __init__(self, my_port, peers, on_leader_change):
+        self.on_leader_change = on_leader_change
+        self.leading = False
+        self.current_term = 0
+        self.requests = []
+        self.events = []
+
+    def handle(self, req):
+        self.requests.append(req)
+        return f"ELECTION {req.cmd}"
+
+    def is_leader(self):
+        return self.leading
+
+    def term(self):
+        return self.current_term
+
+    def start(self):
+        self.events.append("election.start")
+
+    def stop(self):
+        self.events.append("election.stop")
+
+
+class FakeViews:
+    """Stands in for ViewManager (Öğrenci3): records propose() and handle_view()."""
+
+    def __init__(self, node, my_port, all_ports, mode, vnodes, replicator):
+        self.args = (my_port, all_ports, mode, vnodes)
+        self.level4_owners = node.owners
+        self.override = None             # function key -> owners, set by a test
+        self.proposals = []
+        self.requests = []
+        self.fail_next = False
+
+    def owners(self, key):
+        return (self.override or self.level4_owners)(key)
+
+    def handle_view(self, req):
+        self.requests.append(req)
+        return "VIEWS VIEW"
+
+    def propose(self, alive_ports, term):
+        if self.fail_next:
+            self.fail_next = False
+            raise RuntimeError("propose failed")
+        self.proposals.append((list(alive_ports), term))
+
+
+PEERS3 = [(HOST, 5001), (HOST, 5002)]
+
+
+def healing_node(port=5000, fakes=True):
+    """A Level 5 node (replicas 2, 3 servers).
+
+    fakes=False uses the real Election (Öğrenci2; not started, so no thread and no network)
+    and PendingViews until repair.py exists.
+    """
+    node = replicated_node(port)
+    peers = [(HOST, p) for p in (5000, 5001, 5002) if p != port]
+    if fakes:
+        healer = SelfHealing(node, port, peers, "ring", 50, detector_factory=FakeDetector,
+                             election_factory=FakeElection, views_factory=FakeViews)
+    else:
+        healer = SelfHealing(node, port, peers, "ring", 50, detector_factory=FakeDetector,
+                             views_factory=PendingViews)
+    return node, healer
+
+
+class TestL5Kanca(unittest.TestCase):
+    def test_ohne_self_healing_unveraendert(self):
+        node = replicated_node(5000)
+        for line in ("PING 5001", "VOTE 1 5001", "LEAD 1 5001", "VIEW 1000 5000,5001", "LEADER"):
+            self.assertEqual(execute(node, line), ERR_UNKNOWN, line)   # exactly Level 4
+        self.assertFalse(node.healing)
+
+    def test_ping_pong(self):
+        node, _ = healing_node()
+        self.assertEqual(execute(node, "PING 5001"), "PONG")
+        self.assertEqual(execute(node, "ping 5001"), "PONG")            # commands are case-insensitive
+        for bad in ("PING", "PING abc", "PING 0", "PING 70000", "PING 5001 x"):
+            self.assertEqual(execute(node, bad), ERR_UNKNOWN, bad)
+
+    def test_weiterleitung_an_module(self):
+        node, healer = healing_node()
+        self.assertEqual(execute(node, "VOTE 3 5001"), "ELECTION VOTE")
+        self.assertEqual(execute(node, "LEAD 3 5001"), "ELECTION LEAD")
+        self.assertEqual(execute(node, "LEADER"), "ELECTION LEADER")
+        self.assertEqual(execute(node, "VIEW 3001 5000,5001"), "VIEWS VIEW")
+        self.assertEqual([r.cmd for r in healer.election.requests], ["VOTE", "LEAD", "LEADER"])
+        self.assertEqual([r.cmd for r in healer.views.requests], ["VIEW"])
+
+    def test_kanca_vor_besitz_und_syncing(self):
+        node, healer = healing_node()
+        healer.views.override = lambda key: [f"{HOST}:5001", f"{HOST}:5002"]   # we own nothing
+        node.ready = False
+        self.assertEqual(execute(node, "GET k1"), "ERR WRONG_NODE 5001")       # ownership from the view
+        self.assertEqual(execute(node, "PING 5001"), "PONG")                    # no key, no ownership
+        self.assertEqual(execute(node, "LEADER"), "ELECTION LEADER")            # also while SYNCING
+
+    def test_besitz_folgt_der_view(self):
+        node, healer = healing_node()
+        key = key_with_owners(healer.views.level4_owners, 5001, 5002)
+        self.assertEqual(execute(node, f"GET {key}"), "ERR WRONG_NODE 5001")
+        healer.views.override = lambda k: [f"{HOST}:5000", f"{HOST}:5001"]
+        self.assertEqual(execute(node, f"GET {key}"), "NOT_FOUND")             # now we own it
+        self.assertIs(node.owners.__self__, healer.views)                       # SYNC filter too
+
+    def test_echte_wahl_und_platzhalter_views(self):
+        node, healer = healing_node(fakes=False)
+        self.assertEqual(type(healer.election).__name__, "Election")
+        level4 = replicated_node(5000)
+        for i in range(200):                                  # PendingViews: ownership as in Level 4
+            self.assertEqual(node.owners(f"k{i}"), level4.owners(f"k{i}"))
+        self.assertEqual(execute(node, "VIEW 1000 5000,5001"), ERR_UNKNOWN)
+        self.assertEqual(healer.views.view(), (0, [5000, 5001, 5002]))
+        # the real election answers through the hook
+        self.assertEqual(execute(node, "LEADER"), "LEADER NONE 0")
+        self.assertEqual(execute(node, "VOTE 1 5001"), "VOTE_OK 1")
+        self.assertEqual(execute(node, "VOTE 1 5002"), "VOTE_NO 1")   # one vote per term
+        self.assertEqual(execute(node, "LEAD 1 5001"), "OK 1")
+        self.assertEqual(execute(node, "LEADER"), "LEADER 1 5001")
+        self.assertFalse(healer.election.is_leader())
+
+    def test_view_manager_parameter(self):
+        _, healer = healing_node(port=5001)
+        self.assertEqual(healer.views.args, (5001, [5000, 5001, 5002], "ring", 50))
+
+
+class TestL5Verdrahtung(unittest.TestCase):
+    def setUp(self):
+        self.node, self.healer = healing_node()
+        self.healer.start()
+        self.addCleanup(self.healer.stop)
+        self.det, self.el, self.views = self.healer.detector, self.healer.election, self.healer.views
+
+    def test_ausfall_als_leader_schlaegt_view_vor(self):
+        self.el.leading, self.el.current_term = True, 4
+        self.det.up = {(HOST, 5002)}
+        self.det.on_change((HOST, 5001), False)
+        self.healer.wait_idle()
+        self.assertEqual(self.views.proposals, [([5000, 5002], 4)])   # alive peers + ourselves
+
+    def test_ausfall_als_follower_nichts(self):
+        self.det.up = {(HOST, 5002)}
+        self.det.on_change((HOST, 5001), False)
+        self.healer.wait_idle()
+        self.assertEqual(self.views.proposals, [])
+
+    def test_neuer_leader(self):
+        self.det.up = {(HOST, 5001)}
+        self.el.on_leader_change(5001, 2)          # someone else: nothing to do
+        self.el.on_leader_change(None, 3)          # election running: nothing to do
+        self.el.on_leader_change(5000, 3)          # we: propose once right away
+        self.healer.wait_idle()
+        self.assertEqual(self.views.proposals, [([5000, 5001], 3)])
+
+    def test_reihenfolge_bleibt_und_fehler_stoppt_nicht(self):
+        self.el.leading, self.el.current_term = True, 1
+        self.views.fail_next = True
+        with self.assertLogs("server", level="ERROR"):
+            self.det.on_change((HOST, 5001), False)
+            self.det.up = {(HOST, 5001), (HOST, 5002)}
+            self.det.on_change((HOST, 5001), True)
+            self.healer.wait_idle()
+        self.assertEqual(self.views.proposals, [([5000, 5001, 5002], 1)])
+
+    def test_start_stop(self):
+        self.assertEqual(self.det.events, ["detector.start"])
+        self.assertEqual(self.el.events, ["election.start"])
+        self.healer.stop()
+        self.assertEqual(self.el.events, ["election.start", "election.stop"])
+        self.assertEqual(self.det.events, ["detector.start", "detector.stop"])
+        self.assertFalse(self.healer._worker.is_alive())
+
+
+class TestL5UeberDasNetz(unittest.TestCase):
+    """A real server process with "self_healing": true answers PING; once killed it is reported down.
+
+    A real process is needed: stopping serve() in-process closes only the listening socket,
+    the open PING connection would keep being answered. A crash closes everything.
+    """
+
+    def test_detector_gegen_echten_serverprozess(self):
+        ports = [free_port() for _ in range(3)]
+        config = {"placement": "ring", "vnodes": 50, "replicas": 2, "self_healing": True,
+                  "servers": [{"host": HOST, "port": p} for p in ports]}
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(config, f)
+        self.addCleanup(os.remove, path)
+        proc = subprocess.Popen([sys.executable, "-m", "server.server", "--port", str(ports[0]),
+                                 "--cluster", path],      # self_healing from the file
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        answer = None
+        for _ in range(100):                               # wait until it listens
+            try:
+                with KVClient(HOST, ports[0], timeout=1.0) as c:
+                    answer = c.send_command("PING 4999")
+                break
+            except Exception:
+                threading.Event().wait(0.05)
+        self.assertEqual(answer, "PONG")
+        changes = []
+        det = FailureDetector(4999, [(HOST, ports[0])], lambda p, up: changes.append(up),
+                              interval=0.1, timeout=0.2)
+        det.start()
+        self.addCleanup(det.stop)
+        threading.Event().wait(1.0)
+        self.assertEqual(changes, [])                      # answers PONG: stays up
+        proc.kill()                                        # crash
+        for _ in range(50):
+            if changes:
+                break
+            threading.Event().wait(0.1)
+        self.assertEqual(changes[:1], [False])
+
+
+class TestSelfHealingKomutSatiri(unittest.TestCase):
+    def run_server(self, *args):
+        return subprocess.run([sys.executable, "-m", "server.server", *args],
+                              capture_output=True, text=True, timeout=30)
+
+    def test_ungueltige_kombinationen(self):
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(CONFIG3, f)
+        self.addCleanup(os.remove, path)
+        r = self.run_server("--port", "5000", "--self-healing")                       # no cluster
+        self.assertEqual(r.returncode, 2)
+        r = self.run_server("--port", "5000", "--cluster", path, "--self-healing")    # replicas 1
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("replicas", r.stderr)
 
 
 class TestServe(unittest.TestCase):

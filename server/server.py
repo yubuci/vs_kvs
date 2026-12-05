@@ -16,30 +16,63 @@ Sharding + replication (Level 4, --cluster with replicas >= 2): every key lives 
 it to the other owner(s) with REPL before answering OK. With replicas = 1 the code path is
 exactly the Level 3 one.
 
+Self-healing (Level 5, cluster file with "self_healing": true, or --self-healing): every server
+PINGs the others (server/heartbeat.py), the servers elect a leader (server/election.py) and the
+leader announces which servers are alive (VIEW, server/repair.py). Ownership then follows the
+view. The Level 5 messages (PING, VOTE, LEAD, VIEW, LEADER) are handled before the ownership
+check. Without self-healing none of this exists and the server behaves exactly like Level 4.
+
 Run (from the repository root):
     python -m server.server --port 5000                                   # standalone (Level 1)
     python -m server.server --port 5000 --role primary --peers 127.0.0.1:5001,127.0.0.1:5002
     python -m server.server --port 5001 --role backup --primary 127.0.0.1:5000
     python -m server.server --port 5000 --cluster servers_level3.json [--placement ring|modn] [--vnodes 50]
     python -m server.server --port 5000 --cluster servers_level4.json [--replicas 2]
+    python -m server.server --port 5000 --cluster servers_level5.json [--self-healing]
 """
 
 import argparse
+import importlib
 import logging
+import queue
 import socket
 import threading
+import time
 
 from common.protocol import (
-    CMD_GET, CMD_REPL, CMD_SET, CMD_STATS, CMD_SYNC, ENCODING, ERR_FULL, ERR_SYNCING, ERR_UNKNOWN, ERR_VALUE,
-    RESP_NOT_FOUND, RESP_OK,
+    CMD_GET, CMD_LEAD, CMD_LEADER, CMD_PING, CMD_REPL, CMD_SET, CMD_STATS, CMD_SYNC, CMD_VIEW, CMD_VOTE,
+    ENCODING, ERR_FULL, ERR_SYNCING, ERR_UNKNOWN, ERR_VALUE, RESP_NOT_FOUND, RESP_OK, RESP_PONG,
     LineTooLongError, encode_line, format_not_primary, format_stats, format_value,
     format_wrong_node, parse_line, read_line,
 )
 from common.config import ConfigError, load_shard_config
 from common.ring import MAX_NODES, make_owners, make_placement, node_id
+from server.election import Election
+from server.heartbeat import FailureDetector
 from server.replication import Replicator
 from server.store import Store
 from server.sync import pull_sync, recover_from_peers, serve_sync
+
+# Level 5 messages: no key, handled before the ownership check (plan 3.7)
+L5_COMMANDS = (CMD_PING, CMD_VOTE, CMD_LEAD, CMD_VIEW, CMD_LEADER)
+
+
+def _optional(module, name):
+    """The class `name` from `module`, or None while that module does not exist yet.
+
+    Level 5 is built by three people: repair.py (Öğrenci3) arrives later. Until then the server
+    uses the stand-in below. Only a MISSING module is tolerated;
+    an error inside an existing module is raised as usual.
+    """
+    try:
+        return getattr(importlib.import_module(module), name)
+    except ModuleNotFoundError as e:
+        if e.name != module:
+            raise
+        return None
+
+
+ViewManager = _optional("server.repair", "ViewManager")
 
 log = logging.getLogger("server")
 
@@ -59,6 +92,9 @@ class Node:
     owners      Level 4 only: function key -> [owner, backup, ...]; None unless replicas >= 2
     addrs       Level 4 only: node_id -> (host, port), the REPL target of another owner
     ready       Level 4 only: False while recovering (SET/GET -> ERR SYNCING); True otherwise
+    healing     Level 5 only: True when self-healing is on (then election and views are set)
+    election    Level 5 only: answers VOTE, LEAD and LEADER (server/election.py)
+    views       Level 5 only: answers VIEW and decides ownership (server/repair.py)
     """
 
     def __init__(self, store, role=None, replicator=None, primary=None,
@@ -76,6 +112,10 @@ class Node:
         # Meanwhile SET/GET get ERR SYNCING (the client asks the other copy); REPL and STATS
         # are served normally: the other servers send REPL as soon as they marked us alive.
         self.ready = True
+        # Level 5: set by SelfHealing; without self-healing the server is exactly Level 4
+        self.healing = False
+        self.election = None
+        self.views = None
 
 
 def cluster_settings(config, host, port, placement=None, vnodes=None):
@@ -158,6 +198,11 @@ def execute_request(node, req):
     if not req.ok:
         return req.error                 # ERR KEY / ERR VALUE / ERR UNKNOWN
 
+    if node.healing and req.cmd in L5_COMMANDS:
+        # Level 5 hook (plan 3.7): no key, so before the ownership check; answered also while
+        # SYNCING, otherwise a recovering server would look dead to the failure detectors
+        return execute_l5(node, req)
+
     if node.owners is not None:
         # Level 4 (replicas >= 2): only the key's owners store, read or accept a REPL for it
         if req.cmd in (CMD_SET, CMD_GET, CMD_REPL):
@@ -209,6 +254,127 @@ def execute_request(node, req):
 
     # SYNC reaches this point only on a server that is not the primary (see handle_client)
     return ERR_UNKNOWN
+
+
+def execute_l5(node, req):
+    """Level 5 messages. server.py only forwards them; the modules own the logic."""
+    if req.cmd == CMD_PING:
+        return RESP_PONG                 # being able to answer is the whole point of a PING
+    if req.cmd == CMD_VIEW:
+        return node.views.handle_view(req)
+    return node.election.handle(req)     # VOTE, LEAD, LEADER
+
+
+class PendingViews:
+    """Stand-in for server/repair.py (Öğrenci3) until it exists: the view never changes.
+
+    Ownership stays the Level 4 one (all servers), so a self-healing server without the real
+    modules behaves like Level 4 apart from answering PING.
+    TODO(Level 5): delete once server/repair.py is on main.
+    """
+
+    def __init__(self, node, my_port, all_ports, mode, vnodes, replicator):
+        self._owners = node.owners       # the static Level 4 ownership (all servers)
+        self._ports = list(all_ports)
+
+    def owners(self, key):
+        return self._owners(key)
+
+    def handle_view(self, req):
+        return ERR_UNKNOWN
+
+    def propose(self, alive_ports, term):
+        log.info("view change not available yet (alive: %s, term %s)", alive_ports, term)
+
+    def repair_push(self, old_view, new_view):
+        return {"sent": 0, "full": 0, "down": 0}
+
+    def rejoin(self):
+        pass
+
+    def view(self):
+        return 0, list(self._ports)
+
+
+class SelfHealing:
+    """Creates, connects, starts and stops the three Level 5 modules of one server (plan 3.7).
+
+    - FailureDetector reports a peer going down or coming back -> if we are the leader,
+      propose a new view with the peers that are alive now (plus ourselves).
+    - Election reports a new leader -> if it is us, propose once right away.
+    Both callbacks only put work into a queue; one worker thread runs it. So the detector's
+    PING threads never wait for network I/O of propose(), and views are proposed in the
+    order the events happened.
+
+    The factories exist for the tests; normally the real modules are used (PendingViews until repair.py exists).
+    """
+
+    def __init__(self, node, my_port, peers, mode, vnodes,
+                 detector_factory=FailureDetector, election_factory=None, views_factory=None):
+        self.node = node
+        self.my_port = my_port
+        all_ports = sorted([my_port] + [p for _, p in peers])
+        views_factory = views_factory or ViewManager or PendingViews
+        election_factory = election_factory or Election
+        # The view manager reads node.owners (the Level 4 ownership) before it is replaced
+        self.views = views_factory(node, my_port, all_ports, mode, vnodes, node.replicator)
+        self.election = election_factory(my_port, peers, self._on_leader_change)
+        self.detector = detector_factory(my_port, peers, self._on_peer_change)
+        self._tasks = queue.Queue()
+        self._worker = None
+        node.views = self.views
+        node.election = self.election
+        node.owners = self.views.owners  # ownership (and the SYNC filter) now follow the view
+        node.healing = True
+
+    def alive_ports(self):
+        """Ports of the servers that count as alive: the detector's view plus this server."""
+        return sorted([self.my_port] + [port for _, port in self.detector.alive()])
+
+    def _on_peer_change(self, peer, up):
+        self._tasks.put(self._propose_if_leader)
+
+    def _on_leader_change(self, leader_port, term):
+        if leader_port == self.my_port:
+            # A new leader announces the view once, even if nothing changed meanwhile
+            self._tasks.put(lambda: self.views.propose(self.alive_ports(), term))
+
+    def _propose_if_leader(self):
+        if self.election.is_leader():
+            self.views.propose(self.alive_ports(), self.election.term())
+
+    def _work(self):
+        while True:
+            task = self._tasks.get()
+            try:
+                if task is None:
+                    return
+                task()
+            except Exception:            # a failed propose must not stop later ones
+                log.exception("self-healing task failed")
+            finally:
+                self._tasks.task_done()
+
+    def wait_idle(self, limit=5.0):
+        """Wait until every queued task has run (tests). Raises TimeoutError after `limit` s."""
+        end = time.monotonic() + limit
+        while self._tasks.unfinished_tasks:
+            if time.monotonic() > end:
+                raise TimeoutError("self-healing tasks did not finish")
+            time.sleep(0.005)
+
+    def start(self):
+        self._worker = threading.Thread(target=self._work, daemon=True, name="self-healing")
+        self._worker.start()
+        self.detector.start()
+        self.election.start()
+
+    def stop(self):
+        self.election.stop()
+        self.detector.stop()
+        if self._worker is not None:
+            self._tasks.put(None)
+            self._worker.join(timeout=5)
 
 
 def replicated_set(node, key, value, owners):
@@ -358,19 +524,24 @@ def main():
                         help="with --cluster: overrides the number of virtual nodes from the file")
     parser.add_argument("--replicas", type=int, default=None,
                         help="Level 4, with --cluster: copies per key; overrides the file (1 = Level 3)")
+    parser.add_argument("--self-healing", action="store_true", default=None,
+                        help="Level 5, with --cluster and replicas >= 2: heartbeat, leader election, "
+                             "self-repair; overrides the file")
     args = parser.parse_args()
 
     # Level 3 options: sharding and replication are combined only in Level 4
     if args.cluster and args.role:
         parser.error("--cluster cannot be combined with --role (sharding + replication is Level 4)")
-    if not args.cluster and (args.placement is not None or args.vnodes is not None or args.replicas is not None):
-        parser.error("--placement, --vnodes and --replicas are only valid with --cluster")
+    if not args.cluster and (args.placement is not None or args.vnodes is not None
+                             or args.replicas is not None or args.self_healing):
+        parser.error("--placement, --vnodes, --replicas and --self-healing are only valid with --cluster")
     if args.vnodes is not None and args.vnodes < 1:
         parser.error("--vnodes must be at least 1")
     if args.replicas is not None and args.replicas < 1:
         parser.error("--replicas must be at least 1")
     sharding = None
     replication = None
+    healing = False
     if args.cluster:
         try:
             config = load_shard_config(args.cluster)
@@ -381,6 +552,10 @@ def main():
                                                args.placement, args.vnodes)
             else:
                 sharding = cluster_settings(config, args.host, args.port, args.placement, args.vnodes)
+            # "self_healing" in the file (Öğrenci2, config 1.4); missing = off; --self-healing overrides
+            healing = bool(args.self_healing or config.get("self_healing", False))
+            if healing and not replication:
+                raise ValueError("self-healing needs replicas >= 2 (two copies to heal from)")
         except (ConfigError, ValueError) as e:
             parser.error(str(e))
 
@@ -437,6 +612,17 @@ def main():
         def on_ready():
             sync_from_primary(node, args.port)
 
+    healer = None
+    if healing:
+        # Level 5: PING the others, take part in the election, follow the leader's view.
+        # Started before listening: our own PINGs need no open socket, and the others' PINGs
+        # are queued by the OS until the accept loop runs.
+        healer = SelfHealing(node, args.port, replication["peers"],
+                             replication["mode"], replication["vnodes"])
+        healer.start()
+        log.info("self-healing on (election: %s, views: %s)",
+                 type(healer.election).__name__, type(healer.views).__name__)
+
     try:
         serve(args.host, args.port, node, on_ready=on_ready)
     except OSError as e:
@@ -444,6 +630,8 @@ def main():
         log.error("sunucu baslatilamadi: %s", e)  # TODO: translate log and help texts from Turkish
         raise SystemExit(1)
     finally:
+        if healer is not None:
+            healer.stop()
         if replicator is not None:
             replicator.close()
 
