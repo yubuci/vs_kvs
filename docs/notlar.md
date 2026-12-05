@@ -703,3 +703,9 @@ Hedef: Level 4'te bir sunucu çökünce sistem bunu fark etmiyor. Level 5'in ilk
   - `measure_detection`'ı Windows'ta çalıştırmak.
   - `repair.py` gelince uçtan uca deneme ve `server.py`'deki son `TODO(Level 5)`.
   - Rapor notu.
+
+
+  ### Ölçüm, Windows (05.12, Windows 11, Python 3.11.9, seçim de çalışırken)
+- Tespit süresi: medyan 1,58 sn, en az 1,37, en çok 1,84 sn (20 değer). Linux'tan ~0,3 sn yavaş: Windows kapalı bir porta bağlanmayı hemen reddetmiyor, her kaçan PING 0,3 sn'lik timeout'u bekliyor. Bu yüzden değerler hesapladığımız üst sınıra (1,8 sn) yakın; plandaki "~1,5–2 sn" tahmini de bu davranışa karşılık geliyor. 1,84 sn sınırı 0,04 sn aşıyor (thread zamanlaması); betiğin 0,2 sn'lik payı içinde.
+- Yanlış alarm: 300 client, 60 sn, ~25.000 istek/sn (toplam 1,51 milyon), hiç başarısız istek yok, 0 yanlış alarm.
+- Rapor için: Linux ve Windows değerleri yan yana bir tabloda; fark, Windows'ta 0,3 sn'lik bağlanma timeout'unun neden gerekli olduğunu da gösteriyor (timeout olmasa Windows'un ~2 sn'lik reddi her kaçan PING'i uzatırdı).
