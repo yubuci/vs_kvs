@@ -188,8 +188,8 @@ class TestRouting(FakeServerTestCase):
     def test_set_goes_to_primary(self):
         primary, backup = self.fake("OK"), self.fake("OK")
         c = self.cluster(entry(primary.addr, "primary"), entry(backup.addr, "backup"))
-        self.assertEqual(c.send_command("SET k1 merhaba dünya"), "OK")
-        self.assertEqual(primary.received(), ["SET k1 merhaba dünya"])
+        self.assertEqual(c.send_command("SET k1 hello world"), "OK")
+        self.assertEqual(primary.received(), ["SET k1 hello world"])
         self.assertEqual(backup.received(), [])
 
     def test_set_finds_primary_by_role_not_by_position(self):
@@ -272,11 +272,11 @@ class TestFailure(FakeServerTestCase):
     def test_primary_down_set_fails_but_get_works_from_backup(self):
         # The Level 2 demo scenario: "kill the primary: GET works, what does SET return?"
         dead_primary = (HOST, closed_port())
-        backup = self.fake("VALUE merhaba")
+        backup = self.fake("VALUE hello")
         c = self.cluster(entry(dead_primary, "primary"), entry(backup.addr, "backup"))
-        self.assertEqual(c.send_command("GET k1"), "VALUE merhaba")
+        self.assertEqual(c.send_command("GET k1"), "VALUE hello")
         with self.assertRaises(KVError) as ctx:
-            c.send_command("SET k1 yeni")
+            c.send_command("SET k1 new")
         self.assertIn("Primary", str(ctx.exception))
         self.assertEqual(backup.received(), ["GET k1"])        # the SET was NOT sent to the backup
 
@@ -285,7 +285,7 @@ class TestFailure(FakeServerTestCase):
         c = self.cluster(entry(dead1, "primary"), entry(dead2, "backup"))
         with self.assertRaises(KVError) as ctx:
             c.send_command("GET k1")
-        self.assertIn("Hiçbir sunucuya", str(ctx.exception))
+        self.assertIn("No server can be reached", str(ctx.exception))
         self.assertIn(str(dead1[1]), str(ctx.exception))       # the message names the addresses it tried
 
     def test_connect_fails_only_when_nobody_is_reachable(self):
@@ -317,18 +317,18 @@ class TestCommandLine(FakeServerTestCase):
         return path
 
     def test_port_mode_is_unchanged_level_1_behaviour(self):
-        server = self.fake("VALUE merhaba dünya")
+        server = self.fake("VALUE hello world")
         result = self.run_client("--port", str(server.port), "GET", "k1")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.strip(), "VALUE merhaba dünya")
+        self.assertEqual(result.stdout.strip(), "VALUE hello world")
 
     def test_servers_mode_routes_set_to_primary(self):
         primary, backup = self.fake("OK"), self.fake("OK")
         path = self.servers_file(entry(primary.addr, "primary"), entry(backup.addr, "backup"))
-        result = self.run_client("--servers", path, "SET", "k1", "merhaba", "dünya")
+        result = self.run_client("--servers", path, "SET", "k1", "hello", "world")
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout.strip(), "OK")
-        self.assertEqual(primary.received(), ["SET k1 merhaba dünya"])   # arguments joined with one space
+        self.assertEqual(primary.received(), ["SET k1 hello world"])   # arguments joined with one space
         self.assertEqual(backup.received(), [])
 
     def test_server_err_gives_exit_code_1(self):
@@ -340,11 +340,11 @@ class TestCommandLine(FakeServerTestCase):
         path = self.servers_file(entry((HOST, closed_port()), "primary"))
         result = self.run_client("--servers", path, "GET", "k1")
         self.assertEqual(result.returncode, 2)
-        self.assertIn("Hata:", result.stderr)
+        self.assertIn("Error:", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
     def test_missing_servers_file_gives_clear_error(self):
-        result = self.run_client("--servers", os.path.join(ROOT, "yok_servers.json"), "GET", "k1")
+        result = self.run_client("--servers", os.path.join(ROOT, "missing_servers.json"), "GET", "k1")
         self.assertEqual(result.returncode, 2)
         self.assertIn("not found", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
@@ -352,12 +352,12 @@ class TestCommandLine(FakeServerTestCase):
     def test_port_and_servers_together_are_rejected(self):
         result = self.run_client("--port", "5000", "--servers", "servers.json", "GET", "k1")
         self.assertEqual(result.returncode, 2)
-        self.assertIn("birlikte", result.stderr)
+        self.assertIn("cannot be used together", result.stderr)
 
     def test_neither_port_nor_servers_is_rejected(self):
         result = self.run_client("GET", "k1")
         self.assertEqual(result.returncode, 2)
-        self.assertIn("--port, --servers ya da --cluster", result.stderr)
+        self.assertIn("--port, --servers or --cluster", result.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -401,9 +401,9 @@ class TestShardedRouting(ShardedTestCase):
         place = self.place_for(servers)
         for server in servers:
             key = key_owned_by(place, node_id(*server.addr))
-            c.send_command(f"SET {key} merhaba dünya")
+            c.send_command(f"SET {key} hello world")
             c.send_command(f"GET {key}")
-            self.assertEqual(server.received()[-2:], [f"SET {key} merhaba dünya", f"GET {key}"])
+            self.assertEqual(server.received()[-2:], [f"SET {key} hello world", f"GET {key}"])
         # every server got exactly its own two commands, nobody got another server's
         self.assertEqual([len(s.received()) for s in servers], [2, 2, 2])
 
@@ -506,7 +506,7 @@ class TestShardedRedirect(ShardedTestCase):
         c = self.sharded([shard_entry(a.addr), shard_entry(b.addr)])
         with self.assertRaises(KVError) as ctx:
             c.send_command("GET k1")
-        self.assertIn("anlaşamıyor", str(ctx.exception))
+        self.assertIn("disagree", str(ctx.exception))
         self.assertEqual(len(a.received()) + len(b.received()), 2)      # asked once each, then stopped
 
     def test_redirect_to_a_dead_port_raises(self):
@@ -597,55 +597,55 @@ class TestShardedStats(ShardedTestCase):
         full = format_stats_report({"127.0.0.1:5000": 5, "127.0.0.1:5001": 7})
         self.assertEqual(full, "STATS 12\n  127.0.0.1:5000: 5\n  127.0.0.1:5001: 7")
         partial = format_stats_report({"127.0.0.1:5000": 5, "127.0.0.1:5001": None})
-        self.assertIn("STATS 5 (EKSİK: 1", partial)
-        self.assertIn("127.0.0.1:5001: ulaşılamıyor", partial)
+        self.assertIn("STATS 5 (INCOMPLETE: 1", partial)
+        self.assertIn("127.0.0.1:5001: not reachable", partial)
 
 
 class TestShardedLeader(ShardedTestCase):
-    """Level 5: LEADER her sunucuya sorulur; tek satırlık cevap en büyük term'in leader'ı."""
+    """Level 5: LEADER is asked to every server; the one-line answer is the leader of the highest term."""
 
-    def test_herkes_ayni_leaderi_soyluyor(self):
+    def test_everyone_names_the_same_leader(self):
         servers, entries = self.three("LEADER 3 5001")
         c = self.sharded(entries)
         self.assertEqual(c.send_command("LEADER"), "LEADER 3 5001")
-        self.assertEqual(c.send_command("leader"), "LEADER 3 5001")     # büyük/küçük harf fark etmez
+        self.assertEqual(c.send_command("leader"), "LEADER 3 5001")     # case-insensitive
         for server in servers:
-            self.assertEqual(server.received(), ["LEADER", "LEADER"])    # her sunucuya soruldu
+            self.assertEqual(server.received(), ["LEADER", "LEADER"])    # every server was asked
 
-    def test_sunucu_basina_cevaplar_sirayla(self):
+    def test_answers_per_server_in_order(self):
         servers = [self.fake("LEADER 3 5001"), self.fake("LEADER NONE 4"), self.fake("ERR UNKNOWN")]
         c = self.sharded([shard_entry(s.addr) for s in servers])
         leaders = c.leaders()
-        self.assertEqual(list(leaders), [node_id(*s.addr) for s in servers])     # yapılandırma sırası
+        self.assertEqual(list(leaders), [node_id(*s.addr) for s in servers])     # config order
         self.assertEqual(list(leaders.values()), [(3, 5001), (4, None), None])
 
-    def test_en_buyuk_term_kazanir(self):
-        # Leader düştükten hemen sonra: biri hâlâ eski leader'ı (term 3) söylüyor, diğeri yenisini (term 4)
+    def test_highest_term_wins(self):
+        # Right after the leader fails: one still names the old leader (term 3), the other the new one (term 4)
         servers = [self.fake("LEADER 3 5000"), self.fake("LEADER 4 5002"), self.fake("LEADER 4 5002")]
         c = self.sharded([shard_entry(s.addr) for s in servers])
         self.assertEqual(c.send_command("LEADER"), "LEADER 4 5002")
 
-    def test_en_buyuk_termde_leader_yoksa_none(self):
-        # Seçim sürüyor: en yeni term'i bilen sunucu henüz leader bilmiyor; eski term'in leader'ı DÖNMEMELİ
+    def test_none_if_no_leader_in_highest_term(self):
+        # Election running: the server that knows the newest term knows no leader yet; the leader of the old term must NOT be returned
         servers = [self.fake("LEADER 3 5000"), self.fake("LEADER NONE 4")]
         c = self.sharded([shard_entry(s.addr) for s in servers])
         self.assertEqual(c.send_command("LEADER"), "LEADER NONE 4")
 
-    def test_ayni_termde_biri_biliyor_biri_bilmiyor(self):
-        # Yeni leader'ın LEAD'i bir sunucuya ulaşmış, diğerine henüz değil: bilen kazanır
+    def test_same_term_one_knows_one_does_not(self):
+        # The new leader's LEAD has reached one server but not the other yet: the one that knows wins
         servers = [self.fake("LEADER NONE 5"), self.fake("LEADER 5 5001")]
         c = self.sharded([shard_entry(s.addr) for s in servers])
         self.assertEqual(c.send_command("LEADER"), "LEADER 5 5001")
 
-    def test_kapali_sunucu_atlanir(self):
+    def test_dead_server_is_skipped(self):
         live = self.fake("LEADER 2 5001")
         dead = (HOST, closed_port())
         c = self.sharded([shard_entry(dead), shard_entry(live.addr)])
         self.assertEqual(c.leaders(), {node_id(*dead): None, node_id(*live.addr): (2, 5001)})
         self.assertEqual(c.send_command("LEADER"), "LEADER 2 5001")
 
-    def test_hic_cevap_yoksa_hata(self):
-        # Level 4 kümesi (LEADER'ı bilmiyor) ya da hepsi kapalı: tahmin etmek yerine KVError
+    def test_error_if_no_answer_at_all(self):
+        # Level 4 cluster (does not know LEADER) or all down: KVError instead of a guess
         for answer in ("ERR UNKNOWN", "LEADER", "LEADER x 5000", "OK"):
             with self.subTest(answer=answer):
                 servers, entries = self.three(answer)
@@ -653,36 +653,36 @@ class TestShardedLeader(ShardedTestCase):
                     self.sharded(entries).send_command("LEADER")
                 self.assertIn("LEADER", str(ctx.exception))
 
-    def test_argumanli_leader_yonlendirilmez(self):
-        # "LEADER x" geçerli bir komut değil: ilk sunucuya gider, sunucunun ERR'i döner (diğer komutlar gibi)
+    def test_leader_with_argument_is_not_routed(self):
+        # "LEADER x" is not a valid command: it goes to the first server and the server's ERR is returned (like other commands)
         servers, entries = self.three("ERR UNKNOWN")
         c = self.sharded(entries)
         self.assertEqual(c.send_command("LEADER x"), "ERR UNKNOWN")
         self.assertEqual(servers[0].received(), ["LEADER x"])
         self.assertEqual(servers[1].received() + servers[2].received(), [])
 
-    def test_last_server_yok(self):
+    def test_no_last_server(self):
         servers, entries = self.three("LEADER 1 5000")
         c = self.sharded(entries)
         c.send_command("LEADER")
-        self.assertIsNone(c.last_server())                # STATS gibi: herkes cevap verdi
+        self.assertIsNone(c.last_server())                # like STATS: everyone answered
 
-    def test_rapor_metni(self):
+    def test_leader_report_text(self):
         report = format_leader_report({"127.0.0.1:5000": (3, 5001), "127.0.0.1:5001": (4, None),
                                        "127.0.0.1:5002": None})
         self.assertEqual(report.splitlines(), [
             "LEADER NONE 4",
             "  127.0.0.1:5000: term 3, leader 5001",
-            "  127.0.0.1:5001: term 4, leader yok (seçim sürüyor)",
-            "  127.0.0.1:5002: ulaşılamıyor / LEADER bilmiyor",
+            "  127.0.0.1:5001: term 4, no leader (election running)",
+            "  127.0.0.1:5002: not reachable / knows no LEADER",
         ])
         self.assertEqual(format_leader_report({"127.0.0.1:5000": None}).splitlines()[0],
-                         "LEADER ? (hiçbir sunucudan cevap yok)")
+                         "LEADER ? (no answer from any server)")
 
-    def test_ozet_kurali(self):
+    def test_summary_rule(self):
         self.assertIsNone(summarize_leaders({}))
         self.assertIsNone(summarize_leaders({"a": None, "b": None}))
-        self.assertEqual(summarize_leaders({"a": (0, None)}), (0, None))      # henüz seçim olmadı
+        self.assertEqual(summarize_leaders({"a": (0, None)}), (0, None))      # no election yet
         self.assertEqual(summarize_leaders({"a": (2, 5000), "b": (2, 5000), "c": (1, 5001)}), (2, 5000))
 
 
@@ -710,9 +710,9 @@ class TestShardedCommandLine(FakeServerTestCase):
         servers, path = self.setup_three(placement="ring", vnodes=50)
         place = make_placement("ring", [node_id(*s.addr) for s in servers], 50)
         key = key_owned_by(place, node_id(*servers[1].addr))
-        result = self.run_client("--cluster", path, "SET", key, "merhaba", "dünya")
+        result = self.run_client("--cluster", path, "SET", key, "hello", "world")
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "OK"))
-        self.assertEqual(servers[1].received(), [f"SET {key} merhaba dünya"])
+        self.assertEqual(servers[1].received(), [f"SET {key} hello world"])
         self.assertEqual(servers[0].received() + servers[2].received(), [])
 
     def test_placement_option_overrides_the_file(self):
@@ -735,7 +735,7 @@ class TestShardedCommandLine(FakeServerTestCase):
         path = self.shard_file(shard_entry((HOST, closed_port())))
         result = self.run_client("--cluster", path, "GET", "k1")
         self.assertEqual(result.returncode, 2)
-        self.assertIn("Hata:", result.stderr)
+        self.assertIn("Error:", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
     def test_level2_file_is_rejected_with_a_clear_message(self):
@@ -752,10 +752,10 @@ class TestShardedCommandLine(FakeServerTestCase):
             with self.subTest(args=args):
                 result = self.run_client(*args, "GET", "k1")
                 self.assertEqual(result.returncode, 2)
-                self.assertIn("birlikte", result.stderr)
+                self.assertIn("cannot be used together", result.stderr)
         result = self.run_client("--placement", "modn", "--port", "5000", "GET", "k1")
         self.assertEqual(result.returncode, 2)
-        self.assertIn("--placement yalnızca --cluster", result.stderr)
+        self.assertIn("--placement can only be used with --cluster", result.stderr)
 
     def test_unknown_placement_value_is_rejected(self):
         result = self.run_client("--cluster", "a.json", "--placement", "random", "GET", "k1")
@@ -776,8 +776,8 @@ class TestShardedCommandLine(FakeServerTestCase):
         dead = (HOST, closed_port())
         path = self.shard_file(shard_entry(live.addr), shard_entry(dead))
         result = self.run_client("--cluster", path, stdin="STATS\nexit\n")
-        self.assertIn("EKSİK", result.stdout)
-        self.assertIn(f"{node_id(*dead)}: ulaşılamıyor", result.stdout)
+        self.assertIn("INCOMPLETE", result.stdout)
+        self.assertIn(f"{node_id(*dead)}: not reachable", result.stdout)
 
 
 # ---------------------------------------------------------------------------
@@ -833,8 +833,8 @@ class TestFailoverRouting(ReplicatedTestCase):
         # Plan 3.1: either owner accepts a write, so a SET must not fail just because the owner is down
         owner, backup, third, key, c = self.owner_and_backup()
         owner.close()
-        self.assertEqual(c.send_command(f"SET {key} merhaba dünya"), "OK")
-        self.assertEqual(backup.received(), [f"SET {key} merhaba dünya"])
+        self.assertEqual(c.send_command(f"SET {key} hello world"), "OK")
+        self.assertEqual(backup.received(), [f"SET {key} hello world"])
         self.assertEqual(third.received(), [])                          # never the non-holder
 
     def test_owner_syncing_goes_to_the_backup(self):
@@ -910,7 +910,7 @@ class TestFailoverRedirect(ReplicatedTestCase):
         a.response = lambda line: f"ERR WRONG_NODE {owner.port}"
         with self.assertRaises(KVRoutingError) as ctx:
             c.send_command(f"GET {key}")
-        self.assertIn("anlaşamıyor", str(ctx.exception))
+        self.assertIn("disagree", str(ctx.exception))
         self.assertEqual((len(owner.received()), len(a.received())), (1, 1))
         self.assertEqual(backup.connection_count, 0)
 
@@ -935,7 +935,7 @@ class TestReplicasOne(ReplicatedTestCase):
         c = self.sharded(entries, replicas=1)
         with self.assertRaises(KVError) as ctx:
             c.send_command(f"GET {dead_key}")
-        self.assertIn("failover yok", str(ctx.exception))
+        self.assertIn("no failover", str(ctx.exception))
 
     def test_same_owner_as_make_placement(self):
         # The ring.py contract the whole replicas = 1 promise rests on
@@ -986,8 +986,8 @@ class TestReplicatedConstruction(ReplicatedTestCase):
 
     def test_describe_mentions_the_copies(self):
         _, entries = self.three()
-        self.assertIn("2 kopya", self.sharded(entries, replicas=2).describe())
-        self.assertNotIn("kopya", self.sharded(entries).describe())       # Level 3 text unchanged
+        self.assertIn("2 copies", self.sharded(entries, replicas=2).describe())
+        self.assertNotIn("copies", self.sharded(entries).describe())       # Level 3 text unchanged
 
 
 class TestReplicatedCommandLine(FakeServerTestCase):
@@ -1008,7 +1008,7 @@ class TestReplicatedCommandLine(FakeServerTestCase):
         return path
 
     def setup_owner_down(self):
-        owner, backup, third = self.fake(), self.fake("VALUE yedek"), self.fake()
+        owner, backup, third = self.fake(), self.fake("VALUE backup"), self.fake()
         servers = [owner, backup, third]
         owners = make_owners("ring", [node_id(*s.addr) for s in servers], 2, 50)
         key = key_with_holders(owners, [node_id(*owner.addr), node_id(*backup.addr)])
@@ -1018,13 +1018,13 @@ class TestReplicatedCommandLine(FakeServerTestCase):
     def test_replicas_from_the_file_enables_failover(self):
         servers, key = self.setup_owner_down()
         result = self.run_client("--cluster", self.level4_file(servers), "GET", key)
-        self.assertEqual((result.returncode, result.stdout.strip()), (0, "VALUE yedek"))
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "VALUE backup"))
 
     def test_without_replicas_in_the_file_there_is_no_failover(self):
         servers, key = self.setup_owner_down()
         result = self.run_client("--cluster", self.level4_file(servers, replicas=1), "GET", key)
         self.assertEqual(result.returncode, 2)
-        self.assertIn("failover yok", result.stderr)
+        self.assertIn("no failover", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
     def test_bad_replicas_in_the_file_is_a_clear_error(self):
@@ -1042,37 +1042,37 @@ class TestReplicatedCommandLine(FakeServerTestCase):
 
 
 class TestLeaderCommandLine(FakeServerTestCase):
-    """Level 5: `python -m client.client --cluster ... LEADER` gerçek bir süreç olarak."""
+    """Level 5: `python -m client.client --cluster ... LEADER` as a real process."""
 
-    # Yardımcılar ödünç alınır (miras alınsaydı TestShardedCommandLine'ın testleri iki kez çalışırdı)
+    # The helpers are borrowed (with inheritance, the tests of TestShardedCommandLine would run twice)
     run_client = TestShardedCommandLine.run_client
     shard_file = TestShardedCommandLine.shard_file
 
-    def test_leader_raporu(self):
+    def test_leader_report(self):
         servers = [self.fake("LEADER 2 5001"), self.fake("LEADER 2 5001"), self.fake("LEADER 1 5000")]
         path = self.shard_file(*(shard_entry(s.addr) for s in servers))
         result = self.run_client("--cluster", path, "LEADER")
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = result.stdout.splitlines()
         self.assertEqual(lines[0], "LEADER 2 5001")
-        self.assertEqual(len(lines), 4)                   # özet + 3 sunucu
+        self.assertEqual(len(lines), 4)                   # summary + 3 servers
         self.assertIn(f"{node_id(*servers[2].addr)}: term 1, leader 5000", result.stdout)
 
-    def test_leader_hic_cevap_yoksa_cikis_kodu_2(self):
-        servers = [self.fake("ERR UNKNOWN") for _ in range(2)]       # Level 4 sunucuları
+    def test_leader_exit_code_2_without_any_answer(self):
+        servers = [self.fake("ERR UNKNOWN") for _ in range(2)]       # Level 4 servers
         path = self.shard_file(*(shard_entry(s.addr) for s in servers))
         result = self.run_client("--cluster", path, "LEADER")
         self.assertEqual(result.returncode, 2)
         self.assertIn("LEADER ?", result.stdout)
 
-    def test_kabukta_leader(self):
+    def test_leader_in_shell(self):
         servers = [self.fake("LEADER 7 5002") for _ in range(2)]
         path = self.shard_file(*(shard_entry(s.addr) for s in servers))
         result = self.run_client("--cluster", path, stdin="LEADER\nexit\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("LEADER 7 5002", result.stdout)
         self.assertIn("term 7, leader 5002", result.stdout)
-        self.assertIn("LEADER (Level 5)", result.stdout)  # komut listesinde görünüyor
+        self.assertIn("LEADER (Level 5)", result.stdout)  # shown in the command list
 
 
 if __name__ == "__main__":

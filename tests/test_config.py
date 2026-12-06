@@ -78,7 +78,7 @@ class TestLoadServers(ConfigTestCase):
 
     def test_file_missing(self):
         with self.assertRaises(ConfigError) as ctx:
-            load_servers(os.path.join(self.dir, "yok.json"))
+            load_servers(os.path.join(self.dir, "missing.json"))
         self.assertIn("not found", str(ctx.exception))
 
     def test_path_is_a_directory(self):
@@ -89,7 +89,7 @@ class TestLoadServers(ConfigTestCase):
         self.assertConfigError('{"servers": [', "not valid JSON")
 
     def test_not_utf8(self):
-        self.assertConfigError(b"\xff\xfe\x00\x00 bozuk", "not valid JSON")
+        self.assertConfigError(b"\xff\xfe\x00\x00 broken", "not valid JSON")
 
     def test_servers_list_missing(self):
         self.assertConfigError({"nodes": [PRIMARY]}, "servers")
@@ -343,7 +343,7 @@ class TestReplicas(ConfigTestCase):
 
 
 class TestSelfHealing(ConfigTestCase):
-    """Level 5 (level5_gorevler.md 3.3): "self_healing" alanı."""
+    """Level 5 (Level 5 plan 3.3): the "self_healing" field."""
 
     THREE = [NODE0, NODE1, NODE2]
 
@@ -356,8 +356,8 @@ class TestSelfHealing(ConfigTestCase):
             load_shard_config(path)
         self.assertIn(fragment, str(ctx.exception))
 
-    def test_varsayilan_false(self):
-        # Alan yoksa False: Level 3 ve 4 dosyaları aynen eskisi gibi çalışır
+    def test_default_false(self):
+        # No field -> False: Level 3 and 4 files work exactly as before
         self.assertIs(self.load({"replicas": 2, "servers": self.THREE})["self_healing"], False)
 
     def test_true_ve_false_kabul(self):
@@ -366,42 +366,42 @@ class TestSelfHealing(ConfigTestCase):
                 config = self.load({"replicas": 2, "self_healing": value, "servers": self.THREE})
                 self.assertIs(config["self_healing"], value)
 
-    def test_bool_olmayan_reddedilir(self):
-        # 1 ve "true" bool değil: tek doğru yazılış JSON'daki true/false
+    def test_non_bool_is_rejected(self):
+        # 1 and "true" are not bools: the only correct spelling is true/false in JSON
         for value in (1, 0, "true", "yes", None, [True]):
             with self.subTest(value=value):
                 self.assertSelfHealingError({"replicas": 2, "self_healing": value, "servers": self.THREE})
 
-    def test_tek_kopyayla_reddedilir(self):
-        # replicas = 1 iken onarılacak bir şey yok: dosya yanlış yazılmış demektir
+    def test_rejected_with_one_copy(self):
+        # with replicas = 1 there is nothing to repair: the file is written wrong
         self.assertSelfHealingError({"self_healing": True, "servers": self.THREE}, "replicas")
         self.assertSelfHealingError({"replicas": 1, "self_healing": True, "servers": self.THREE}, "replicas")
 
-    def test_tek_kopyayla_false_sorun_degil(self):
-        # Kısıt yalnızca açıkken geçerli: "self_healing": false her dosyada yazılabilir
+    def test_false_with_one_copy_is_fine(self):
+        # The constraint applies only when it is on: "self_healing": false may be written in any file
         self.assertIs(self.load({"replicas": 1, "self_healing": False, "servers": self.THREE})["self_healing"],
                       False)
 
-    def test_kopya_hatasi_once_bildirilir(self):
-        # replicas kendisi geçersizse mesaj replicas'ı anlatmalı, self_healing'i değil
+    def test_copy_error_reported_first(self):
+        # if replicas itself is invalid, the message must explain replicas, not self_healing
         self.assertSelfHealingError({"replicas": 0, "self_healing": True, "servers": self.THREE},
                                     '"replicas" must be an integer')
 
-    def test_gercek_servers_level5_json(self):
+    def test_real_servers_level5_json(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         config = load_shard_config(os.path.join(root, "servers_level5.json"))
         self.assertIs(config["self_healing"], True)
         self.assertEqual(config["replicas"], 2)
         self.assertEqual([s["port"] for s in config["servers"]], [5000, 5001, 5002])
 
-    def test_gercek_level3_ve_level4_dosyalari_kapali(self):
+    def test_real_level3_and_level4_files_off(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         for name in ("servers_level3.json", "servers_level4.json"):
-            with self.subTest(dosya=name):
+            with self.subTest(config_path=name):
                 self.assertIs(load_shard_config(os.path.join(root, name))["self_healing"], False)
 
-    def test_level5_dosyasi_load_servers_ile_reddedilir(self):
-        # servers_level5.json'da rol yok: Level 2 okuyucusu onu kabul etmemeli
+    def test_level5_file_rejected_by_load_servers(self):
+        # servers_level5.json has no role: the Level 2 reader must not accept it
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with self.assertRaises(ConfigError):
             load_servers(os.path.join(root, "servers_level5.json"))

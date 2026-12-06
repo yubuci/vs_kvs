@@ -5,7 +5,7 @@ Run (from the repository root):
     python -m scripts.demo_level5                    # servers_level5.json, 200 keys, the leader is stopped
     python -m scripts.demo_level5 --stop follower    # stop a server that is NOT the leader instead
 
-What it shows, in order (plan 6, Aşama B):
+What it shows, in order (plan 6, stage B):
   1. Three servers start; they elect a leader (LEADER, protocol 1.4). 200 keys are written:
      every key is on two servers (STATS about 133 / 133 / 133, total 400).
   2. The leader stops (kill: a crash). The other two notice it (heartbeat) and elect a new
@@ -19,7 +19,7 @@ What it shows, in order (plan 6, Aşama B):
      the 10 written while it was down) and answers them itself. All three name the same leader.
 
 Why 200 keys: while one of three servers is down, the other two hold EVERY key, and a server
-holds at most 256 (plan 3.1, "Kapasite"). With more keys the repair stops at 256 (ERR FULL).
+holds at most 256 (plan 3.1, "capacity"). With more keys the repair stops at 256 (ERR FULL).
 
 The servers are started by scripts/start_cluster.py and are always stopped at the end.
 The demo checks its own results and exits with code 1 if an expectation fails.
@@ -42,8 +42,8 @@ from scripts.start_cluster import (
 
 KEY_COUNT = 200
 NEW_KEY_COUNT = 10
-LIMIT = 20.0            # sn; seçim ve onarım için en fazla bu kadar beklenir (beklenen 1,5-3 sn)
-POLL = 0.05             # sn; bekleme döngülerinin aralığı
+LIMIT = 20.0            # s; wait at most this long for the election and the repair (expected 1.5-3 s)
+POLL = 0.05             # s; interval of the waiting loops
 
 
 def key_name(i):
@@ -51,25 +51,25 @@ def key_name(i):
 
 
 def new_key_name(i):
-    return f"neu{i}"
+    return f"new{i}"
 
 
 class Check:
-    """Demonun kendi kontrolleri (demo_level4 ile aynı): sonda neyin çalıştığı açıkça görünsün."""
+    """The demo's own checks (same as demo_level4): at the end it is clearly visible what worked."""
 
     def __init__(self, out):
         self.out = out
         self.failed = []
 
     def __call__(self, ok, text):
-        self.out(f"   [{'OK' if ok else 'HATA'}] {text}")
+        self.out(f"   [{'OK' if ok else 'FAIL'}] {text}")
         if not ok:
             self.failed.append(text)
         return ok
 
 
 def wait_for(predicate, limit=LIMIT):
-    """predicate() doğru olana kadar bekle. Dönüş: (son değer, geçen süre); süre dolarsa (None, limit)."""
+    """Wait until predicate() is true. Returns: (last value, elapsed time); (None, limit) on timeout."""
     start = time.monotonic()
     while time.monotonic() - start < limit:
         value = predicate()
@@ -80,7 +80,7 @@ def wait_for(predicate, limit=LIMIT):
 
 
 def direct_get(host, port, key):
-    """Bir sunucuya DOĞRUDAN sor (yönlendirme ve failover yok); ulaşılamazsa None."""
+    """Ask a server DIRECTLY (no redirect, no failover); None if unreachable."""
     try:
         with KVClient(host, port, timeout=2.0) as c:
             return c.send_command(f"GET {key}")
@@ -94,7 +94,7 @@ def run_demo(config, stop="leader", key_count=KEY_COUNT, out=print):
         raise ConfigError(f'{config["path"]}: the Level 5 demo needs "self_healing": true')
     by_id = {node_id(s["host"], s["port"]): s for s in servers}
     by_port = {s["port"]: node_id(s["host"], s["port"]) for s in servers}
-    full_owners = make_owners(placement, list(by_id), config["replicas"], vnodes)   # tam view (= Level 4)
+    full_owners = make_owners(placement, list(by_id), config["replicas"], vnodes)   # full view (= Level 4)
     check = Check(out)
 
     out(f"Placement: {placement}, vnodes={vnodes}, replicas={config['replicas']}, self_healing=true")
@@ -105,7 +105,7 @@ def run_demo(config, stop="leader", key_count=KEY_COUNT, out=print):
         with ShardedClient(servers, placement, vnodes, replicas=config["replicas"]) as client:
 
             def agreed(alive_ports, newer_than=0):
-                """Canlı sunucuların hepsi aynı canlı leader'ı söylüyorsa (term, port)."""
+                """(term, port) if all live servers name the same live leader."""
                 leaders = client.leaders()
                 values = {leaders[by_port[p]] for p in alive_ports}
                 if len(values) == 1:
@@ -124,9 +124,9 @@ def run_demo(config, stop="leader", key_count=KEY_COUNT, out=print):
             out(format_leader_report(client.leaders()))
             term, leader_port = leader
 
-            # Açılışta her sunucu diğerlerinden veri çeker (Level 4 toparlanması) ve o sırada SET/GET'e
-            # ERR SYNCING der. Windows'ta bu, seçimden UZUN sürebiliyor (henüz açılmamış bir eşe bağlanmak
-            # zaman aşımına kadar bekler): leader hazır olsa da yazmadan önce herkesin hazır olması beklenir.
+            # At start-up every server pulls data from the others (Level 4 recovery) and meanwhile answers
+            # SET/GET with ERR SYNCING. On Windows this can take LONGER than the election (connecting to a peer
+            # that is not up yet waits for the timeout): even if the leader is ready, wait for everyone before writing.
             synced = all(wait_synced(s["host"], s["port"]) for s in servers)
             check(synced, "all three servers finished their start-up recovery (no ERR SYNCING)")
 
@@ -183,7 +183,7 @@ def run_demo(config, stop="leader", key_count=KEY_COUNT, out=print):
 
             # --- 4. write while it is down ---------------------------------------------------------
             new_keys, i = [], 0
-            while len(new_keys) < NEW_KEY_COUNT:                # bu key'lerin tam view'da kopyası kurbanda
+            while len(new_keys) < NEW_KEY_COUNT:                # in the full view, these keys have a copy on the victim
                 if victim in full_owners(new_key_name(i)):
                     new_keys.append(new_key_name(i))
                 i += 1
@@ -219,7 +219,7 @@ def run_demo(config, stop="leader", key_count=KEY_COUNT, out=print):
 
         out("")
         if check.failed:
-            out(f"{len(check.failed)} check(s) failed (see HATA above).")
+            out(f"{len(check.failed)} check(s) failed (see FAIL above).")
         else:
             out("All checks passed: a failure is detected, a leader is elected, every key gets its "
                 "second copy back, and a restarted server rejoins.")
@@ -245,7 +245,7 @@ def main():
         config["path"] = args.config
         summary = run_demo(config, args.stop, args.keys)
     except (ConfigError, ClusterError, KVError) as e:
-        print(f"Hata: {e}", file=sys.stderr)
+        print(f"Error: {e}", file=sys.stderr)
         raise SystemExit(2)
     except KeyboardInterrupt:
         raise SystemExit(130)

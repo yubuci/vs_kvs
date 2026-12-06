@@ -1,28 +1,29 @@
 """
-Leader seçim süresi ve seçim güvenliği ölçümü (Level 5, Öğrenci2).
+Measurement of the leader election time and of election safety (Level 5).
 
-Bölüm 1, tahmin (sunucusuz): tests/test_election.py'deki Sim ile, yani gerçek Election kodu,
-sahte saat ve sahte ağla. Leader düştükten sonra yeni leader'ın tüm sunucularca bilinmesine
-kadar geçen süre; 200 senaryo, plandaki değerler (seçim süresi 1,5–3 sn, LEAD 0,5 sn'de bir).
+Part 1, prediction (no servers): with the Sim from tests/test_election.py, i.e. the real Election
+code with a fake clock and a fake network. The time from the leader's failure until all servers
+know the new leader; 200 scenarios with the values from the plan (election timeout 1.5-3 s, LEAD
+every 0.5 s).
 
-Bölüm 2, ölçüm (gerçek küme): "self_healing": true ile üç gerçek sunucu. Her tekrarda:
-  1. Herkesin aynı leader'ı söylemesi beklenir (LEADER komutu, protokol 1.4).
-  2. Rastgele bir an (0–0,5 sn, yani heartbeat aralığının rastgele bir yeri) beklenir ve leader
-     öldürülür (stop_server: kill, çökme benzetimi).
-  3. Hayatta kalan iki sunucuya 20 ms'de bir LEADER sorulur. "Yeni leader" = ikisi de AYNI
-     canlı sunucuyu, eski term'den büyük bir term'le söylüyor. Süre = o an − öldürme anı.
-  4. Öldürülen sunucu yeniden başlatılır ve o da yeni leader'ı söyleyene kadar beklenir.
-Ölçüm boyunca bütün LEADER cevapları kaydedilir: aynı term'de iki FARKLI leader görülürse
-seçim güvenliği bozulmuş demektir (beklenen: hiç).
+Part 2, measurement (real cluster): three real servers with "self_healing": true. Every repetition:
+  1. Wait until everyone names the same leader (LEADER command, protocol 1.4).
+  2. Wait a random moment (0-0.5 s, i.e. a random point in the heartbeat interval) and kill the
+     leader (stop_server: kill, simulated crash).
+  3. Ask the two survivors LEADER every 20 ms. "New leader" = both name the SAME live server with
+     a term higher than the old one. Time = that moment - moment of the kill.
+  4. Restart the killed server and wait until it names the new leader too.
+All LEADER answers are recorded during the measurement: if two DIFFERENT leaders are seen in the
+same term, election safety is broken (expected: never).
 
-Beklenen (bölüm 1 ile aynı mantık): son LEAD'den sonra 1,5–3 sn içinde bir follower aday olur;
-leader bu LEAD'den en fazla 0,5 sn sonra öldü, yani öldürmeden sonra ~1,0–3,0 sn. Gerçek ölçüm
-buna ağ gecikmesi ve 20 ms'lik yoklama aralığı kadar ekler. "term atlaması" > 1 ise ilk seçim
-turu sonuçsuz kalmış (split vote) demektir.
+Expected (same logic as part 1): a follower becomes a candidate 1.5-3 s after the last LEAD; the
+leader died at most 0.5 s after that LEAD, so ~1.0-3.0 s after the kill. The real measurement adds
+network delay and the 20 ms polling interval. A "term jump" > 1 means that the first election round
+had no result (split vote).
 
-Çalıştırma (depo kökünden):
-    python -m tests.measure_election --offline           # yalnızca tahmin (saniyeler)
-    python -m tests.measure_election                     # tahmin + 10 tekrar (~1 dk)
+Run (from the repository root):
+    python -m tests.measure_election --offline           # prediction only (seconds)
+    python -m tests.measure_election                     # prediction + 10 repetitions (~1 min)
     python -m tests.measure_election --reps 20 --csv election.csv
 """
 
@@ -42,35 +43,35 @@ from scripts.start_cluster import (
 )
 
 HOST = "127.0.0.1"
-POLL = 0.02            # sn; LEADER yoklama aralığı (ölçümün çözünürlüğü)
-ASK_TIMEOUT = 0.3      # sn; tek bir LEADER sorusunun cevabını en fazla bu kadar bekle
-LEADER_LIMIT = 15.0    # sn; bu sürede yeni leader yoksa tekrar başarısız sayılır
+POLL = 0.02            # s; LEADER polling interval (resolution of the measurement)
+ASK_TIMEOUT = 0.3      # s; wait at most this long for the answer to a single LEADER question
+LEADER_LIMIT = 15.0    # s; if there is no new leader within this time, the repetition counts as failed
 SIM_RUNS = 200
 
 
 # ---------------------------------------------------------------------------
-# Bölüm 1: tahmin (gerçek Election kodu, sahte saat ve ağ)
+# Part 1: prediction (real Election code, fake clock and network)
 # ---------------------------------------------------------------------------
 
 def predict(runs=SIM_RUNS, seed=1000):
-    """Leader düşünce yeni leader'a kadar geçen süreler (sn), Sim ile. Dönüş: liste."""
-    from tests.test_election import HB, Sim     # yalnızca tahminde gerekli (unittest modülü)
+    """Times (s) from the leader's failure to the new leader, with Sim. Returns: a list."""
+    from tests.test_election import HB, Sim     # only needed for the prediction (unittest module)
     times = []
     for i in range(runs):
         sim = Sim(seed=seed + i)
         sim.run_until(lambda: sim.one_leader() is not None, 10)
-        sim.run(HB * random.Random(seed + i).uniform(1.0, 2.0))   # leader en az bir LEAD göndersin
+        sim.run(HB * random.Random(seed + i).uniform(1.0, 2.0))   # let the leader send at least one LEAD
         sim.down.add(sim.one_leader())
         times.append(sim.run_until(lambda: sim.one_leader() is not None, 10))
     return [t for t in times if t is not None]
 
 
 # ---------------------------------------------------------------------------
-# Bölüm 2: gerçek küme
+# Part 2: real cluster
 # ---------------------------------------------------------------------------
 
 def ask_leader(port):
-    """(term, leader_port | None) ya da ulaşılamazsa / cevap bozuksa None."""
+    """(term, leader_port | None), or None if unreachable / the answer is broken."""
     try:
         with KVClient(HOST, port, timeout=ASK_TIMEOUT) as c:
             return parse_leader(c.send_command("LEADER"))
@@ -79,14 +80,14 @@ def ask_leader(port):
 
 
 class Observer:
-    """Bütün LEADER cevaplarını kaydeder: term -> o term'de söylenen leader portları."""
+    """Records all LEADER answers: term -> leader ports named in that term."""
 
     def __init__(self):
         self.by_term = {}
         self.answers = 0
 
     def poll(self, ports):
-        """Portlara sor, cevapları kaydet ve döndür ({port: cevap})."""
+        """Ask the ports, record the answers and return them ({port: answer})."""
         result = {}
         for p in ports:
             answer = ask_leader(p)
@@ -99,12 +100,12 @@ class Observer:
         return result
 
     def violations(self):
-        """Aynı term'de birden fazla leader görülen term'ler (beklenen: boş)."""
+        """Terms in which more than one leader was seen (expected: empty)."""
         return {term: leaders for term, leaders in self.by_term.items() if len(leaders) > 1}
 
 
 def agreed(answers, alive, newer_than=0):
-    """Bütün canlı sunucular aynı canlı leader'ı, newer_than'dan büyük aynı term'le söylüyorsa (term, port)."""
+    """(term, port) if all live servers name the same live leader with the same term greater than newer_than."""
     values = {answers.get(p) for p in alive}
     if len(values) != 1:
         return None
@@ -115,7 +116,7 @@ def agreed(answers, alive, newer_than=0):
 
 
 def wait_agreed(observer, alive, newer_than=0, limit=LEADER_LIMIT):
-    """Herkes aynı leader'ı söyleyene kadar yokla. Dönüş: ((term, port), geçen süre) ya da (None, limit)."""
+    """Poll until everyone names the same leader. Returns: ((term, port), elapsed time) or (None, limit)."""
     start = time.monotonic()
     while time.monotonic() - start < limit:
         found = agreed(observer.poll(alive), alive, newer_than)
@@ -133,7 +134,7 @@ def write_config(path, ports):
 
 
 def measure(base_port, reps, seed=None):
-    """reps kez leader'ı öldür; her tekrar için bir satır (dict). Ayrıca Observer'ı döndürür."""
+    """Kill the leader reps times; one row (dict) per repetition. Also returns the Observer."""
     rng = random.Random(seed)
     ports = [base_port + i for i in range(3)]
     observer = Observer()
@@ -146,15 +147,15 @@ def measure(base_port, reps, seed=None):
         try:
             for p in ports:
                 if not wait_synced(HOST, p):
-                    raise ClusterError(f"{p} açılışta hazır olmadı")
+                    raise ClusterError(f"{p} was not ready at start-up")
             current, first = wait_agreed(observer, ports)
             if current is None:
-                raise ClusterError("başlangıçta ortak bir leader seçilmedi")
-            print(f"  başlangıç: leader {current[1]}, term {current[0]} ({first:.2f} sn içinde görüldü)", flush=True)
+                raise ClusterError("no common leader was elected at the start")
+            print(f"  start: leader {current[1]}, term {current[0]} (seen within {first:.2f} s)", flush=True)
 
             for rep in range(1, reps + 1):
                 old_term, victim = current
-                time.sleep(rng.uniform(0.0, 0.5))              # heartbeat aralığının rastgele bir anı
+                time.sleep(rng.uniform(0.0, 0.5))              # a random moment in the heartbeat interval
                 stop_server(running, victim)
                 t_kill = time.monotonic()
                 alive = [p for p in ports if p != victim]
@@ -163,20 +164,20 @@ def measure(base_port, reps, seed=None):
                 if current is None:
                     rows.append({"rep": rep, "killed": victim, "old_term": old_term, "new_term": "",
                                  "new_leader": "", "seconds": "", "term_jump": ""})
-                    print(f"  {rep:>2}: {victim} öldürüldü -> {LEADER_LIMIT:g} sn içinde yeni leader YOK", flush=True)
+                    print(f"  {rep:>2}: {victim} killed -> NO new leader within {LEADER_LIMIT:g} s", flush=True)
                     break
                 rows.append({"rep": rep, "killed": victim, "old_term": old_term, "new_term": current[0],
                              "new_leader": current[1], "seconds": round(took, 3),
                              "term_jump": current[0] - old_term})
-                print(f"  {rep:>2}: leader {victim} (term {old_term}) öldürüldü -> yeni leader {current[1]}, "
-                      f"term {current[0]}, {took:.2f} sn", flush=True)
+                print(f"  {rep:>2}: leader {victim} (term {old_term}) killed -> new leader {current[1]}, "
+                      f"term {current[0]}, {took:.2f} s", flush=True)
 
-                # Öldürüleni geri getir; o da yeni leader'ı tanıyana kadar bekle (bir sonraki tekrar temiz başlasın)
+                # Bring the killed server back; wait until it knows the new leader too (so the next repetition starts clean)
                 restart_server(running, victim, quiet=True)
                 wait_synced(HOST, victim)
                 back, _ = wait_agreed(observer, ports, newer_than=old_term)
                 if back is None:
-                    raise ClusterError(f"{victim} yeniden başladıktan sonra ortak leader yok")
+                    raise ClusterError(f"no common leader after {victim} restarted")
                 current = back
         finally:
             stop_cluster(running)
@@ -186,47 +187,47 @@ def measure(base_port, reps, seed=None):
 def summary(values):
     if not values:
         return "–"
-    return (f"medyan {statistics.median(values):.2f} sn (en az {min(values):.2f}, "
-            f"en çok {max(values):.2f}, n = {len(values)})").replace(".", ",")
+    return (f"median {statistics.median(values):.2f} s (min {min(values):.2f}, "
+            f"max {max(values):.2f}, n = {len(values)})").replace(".", ",")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Level 5: leader seçim süresi ve seçim güvenliği")
-    parser.add_argument("--reps", type=int, default=10, help="leader'ı öldürme sayısı (varsayılan 10)")
-    parser.add_argument("--base-port", type=int, default=5400, help="ilk port (varsayılan 5400)")
-    parser.add_argument("--offline", action="store_true", help="yalnızca tahmin; sunucu başlatma")
-    parser.add_argument("--seed", type=int, default=None, help="öldürme anları için rastgele tohum")
-    parser.add_argument("--csv", default=None, help="tekrarları bu dosyaya yaz")
+    parser = argparse.ArgumentParser(description="Level 5: leader election time and election safety")
+    parser.add_argument("--reps", type=int, default=10, help="number of times the leader is killed (default 10)")
+    parser.add_argument("--base-port", type=int, default=5400, help="first port (default 5400)")
+    parser.add_argument("--offline", action="store_true", help="prediction only; do not start servers")
+    parser.add_argument("--seed", type=int, default=None, help="random seed for the kill moments")
+    parser.add_argument("--csv", default=None, help="write the repetitions to this file")
     args = parser.parse_args()
     if args.reps < 1:
-        parser.error("--reps en az 1 olmalı")
+        parser.error("--reps must be at least 1")
 
     predicted = predict()
-    print(f"Tahmin (Sim, {SIM_RUNS} senaryo, seçim süresi 1,5–3 sn, LEAD 0,5 sn): {summary(predicted)}")
+    print(f"Prediction (Sim, {SIM_RUNS} scenarios, election timeout 1.5-3 s, LEAD 0.5 s): {summary(predicted)}")
     if args.offline:
         return
 
-    print(f"\nÖlçüm: 3 sunucu, portlar {args.base_port}-{args.base_port + 2}, {args.reps} tekrar")
+    print(f"\nMeasurement: 3 servers, ports {args.base_port}-{args.base_port + 2}, {args.reps} repetitions")
     try:
         rows, observer = measure(args.base_port, args.reps, args.seed)
     except ClusterError as e:
-        raise SystemExit(f"Hata: {e}")
+        raise SystemExit(f"Error: {e}")
 
     times = [r["seconds"] for r in rows if r["seconds"] != ""]
     jumps = [r["term_jump"] for r in rows if r["term_jump"] != ""]
-    print("\n| Tekrar | Öldürülen leader | Eski term | Yeni leader | Yeni term | Süre (sn) |")
+    print("\n| Repetition | Killed leader | Old term | New leader | New term | Time (s) |")
     print("|---|---|---|---|---|---|")
     for r in rows:
         secs = f"{r['seconds']:.2f}".replace(".", ",") if r["seconds"] != "" else "–"
         print(f"| {r['rep']} | {r['killed']} | {r['old_term']} | {r['new_leader'] or '–'} | "
               f"{r['new_term'] or '–'} | {secs} |")
     print(f"\nTahmin: {summary(predicted)}")
-    print(f"Ölçüm:  {summary(times)}")
+    print(f"Measurement:  {summary(times)}")
     extra = sum(1 for j in jumps if j > 1)
-    print(f"Term atlaması > 1 (ilk tur sonuçsuz, split vote): {extra}/{len(jumps)}")
+    print(f"Term jump > 1 (first round without result, split vote): {extra}/{len(jumps)}")
     bad = observer.violations()
-    print(f"Seçim güvenliği: {observer.answers} LEADER cevabı, {len(observer.by_term)} farklı term; "
-          + ("aynı term'de iki leader HİÇ görülmedi." if not bad else f"İHLAL: {bad}"))
+    print(f"Election safety: {observer.answers} LEADER answers, {len(observer.by_term)} different terms; "
+          + ("two leaders in the same term were NEVER seen." if not bad else f"VIOLATION: {bad}"))
 
     if args.csv:
         with open(args.csv, "w", newline="", encoding="utf-8") as f:

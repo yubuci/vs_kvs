@@ -1,26 +1,25 @@
 """
-Yer değiştirme ve dağılım ölçümü (Level 3, raporun ana ölçümü).
+Measurement of moved keys and distribution (Level 3, the main measurement of the report).
 
-Sunucu GEREKMEZ: yerleştirme deterministik bir hesap olduğu için yalnızca
-common/ring.py kullanılır. Bu yüzden sonuçlar platformdan bağımsızdır
-(Windows ve Linux'ta aynı sayılar çıkar).
+NO server is NEEDED: the placement is a deterministic computation, so only common/ring.py is
+used. That is why the results do not depend on the platform (Windows and Linux give the same numbers).
 
-Ölçülenler:
-  1) Yer değiştiren key oranı: sunucu sayısı N'den M'ye değişince (varsayılan 3 -> 4
-     ve 4 -> 3) key'lerin yüzde kaçının sahibi değişiyor.
-     Ayrıca: yer değiştiren key'lerden kaçı ESKİ sunucular arasında taşındı?
-     Consistent hashing'de bu sayı 0 olmalı (key'ler yalnızca yeni sunucuya gider /
-     yalnızca kaldırılan sunucudan gelir). mod N'de büyük olur.
-  2) Dağılım: N sunucuda her sunucuya kaç key düşüyor; en büyük / en küçük,
-     ideal paya oranı, standart sapma.
+What is measured:
+  1) Ratio of moved keys: when the number of servers changes from N to M (default 3 -> 4 and
+     4 -> 3), for what percentage of the keys does the owner change?
+     Also: how many of the moved keys moved BETWEEN OLD servers? With consistent hashing this
+     number must be 0 (keys only go to the new server / only come from the removed server).
+     With mod N it is large.
+  2) Distribution: how many keys each of the N servers gets; max / min, ratio to the ideal
+     share, standard deviation.
 
-Düzenler: mod N ve ring (sanal düğüm sayısı 1, 10, 50, 200).
+Layouts: mod N and ring (1, 10, 50, 200 virtual nodes).
 
-Sunucu kimlikleri ring'in sonucunu etkiler (sanal noktalar "127.0.0.1:5000#i"
-gibi adların hash'iyle yerleşir). Bu yüzden portlar sabittir; --port-sets ile
-ölçüm farklı port kümelerinde tekrarlanır ve en küçük-en büyük aralığı gösterilir.
+The server identities affect the ring result (the virtual points are placed by the hash of names
+like "127.0.0.1:5000#i"). So the ports are fixed; with --port-sets the measurement is repeated on
+different port sets and the min-max range is shown.
 
-Çalıştırma (depo kökünden; birkaç saniye sürer):
+Run (from the repository root; takes a few seconds):
     python -m tests.measure_rebalance
     python -m tests.measure_rebalance --port-sets 5
     python -m tests.measure_rebalance --keys 20000 --vnodes 1 10 50 200 500 --csv rebalance.csv
@@ -36,7 +35,7 @@ HOST = "127.0.0.1"
 
 
 def make_keys(n):
-    """n deterministik key; en uzunu 9 karakter (16 sınırının altında)."""
+    """n deterministic keys; the longest has 9 characters (below the limit of 16)."""
     return [f"key{i:06d}" for i in range(n)]
 
 
@@ -50,10 +49,10 @@ def owners(mode, nodes, vnodes, keys):
 
 
 def movement(mode, vnodes, keys, nodes_before, nodes_after):
-    """İki küme arasında yer değiştiren key'ler.
+    """Keys that move between two clusters.
 
-    Dönüş: (yer değiştiren oranı, yer değiştirenlerden eski sunucular arasında taşınanların sayısı)
-    "Eski sunucular arasında": key'in hem önceki hem sonraki sahibi iki kümede de var olan bir sunucu.
+    Returns: (ratio of moved keys, number of moved keys that moved between old servers)
+    "Between old servers": both the previous and the next owner of the key exist in both clusters.
     """
     before = owners(mode, nodes_before, vnodes, keys)
     after = owners(mode, nodes_after, vnodes, keys)
@@ -69,7 +68,7 @@ def movement(mode, vnodes, keys, nodes_before, nodes_after):
 
 
 def distribution(mode, vnodes, keys, nodes):
-    """Sunucu başına key sayıları ve özetleri."""
+    """Keys per server and summaries."""
     counts = {n: 0 for n in nodes}
     for o in owners(mode, nodes, vnodes, keys):
         counts[o] += 1
@@ -79,45 +78,45 @@ def distribution(mode, vnodes, keys, nodes):
         "counts": values,
         "min": min(values),
         "max": max(values),
-        "max_ideal": max(values) / ideal,          # 1.00 = tamamen dengeli
+        "max_ideal": max(values) / ideal,          # 1.00 = perfectly balanced
         "stdev_pct": statistics.pstdev(values) / ideal * 100,
     }
 
 
 def configs(vnode_list):
-    """[(etiket, mode, vnodes), ...]; mod N için vnodes kullanılmaz."""
+    """[(label, mode, vnodes), ...]; vnodes is not used for mod N."""
     return [("mod N", "modn", 1)] + [(f"ring, vnode {v}", "ring", v) for v in vnode_list]
 
 
 def theoretical_move(mode, n_from, n_to):
-    """Beklenen yer değiştirme oranı (ideal durumda)."""
+    """Expected ratio of moved keys (in the ideal case)."""
     if mode == "ring":
-        # Yalnızca eklenen sunucunun payı gelir / kaldırılan sunucunun payı gider
+        # Only the share of the added server comes / the share of the removed server goes
         return abs(n_to - n_from) / max(n_from, n_to)
-    # mod N: key, hash % n_from == hash % n_to ise yerinde kalır.
-    # Ardışık lcm(n_from, n_to) kalanın yalnızca min(n_from, n_to) tanesinde ikisi eşittir.
+    # mod N: a key stays where it is if hash % n_from == hash % n_to.
+    # Of lcm(n_from, n_to) consecutive remainders, the two are equal for only min(n_from, n_to).
     from math import lcm
     return 1 - min(n_from, n_to) / lcm(n_from, n_to)
 
 
 def fmt_range(values, pct=True, digits=1):
-    """Tek değer ya da "en küçük – en büyük" aralığı."""
+    """A single value or a "min - max" range."""
     f = (lambda x: f"{x * 100:.{digits}f} %") if pct else (lambda x: f"{x:.{digits}f}")
     lo, hi = min(values), max(values)
     return f(lo) if abs(hi - lo) < 1e-12 else f"{f(lo)} – {f(hi)}"
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Yer değiştirme ve dağılım ölçümü (sunucu gerekmez)")
-    parser.add_argument("--keys", type=int, default=10000, help="key sayısı (varsayılan 10000)")
+    parser = argparse.ArgumentParser(description="Measurement of moved keys and distribution (no servers needed)")
+    parser.add_argument("--keys", type=int, default=10000, help="number of keys (default 10000)")
     parser.add_argument("--vnodes", type=int, nargs="+", default=[1, 10, 50, 200],
-                        help="ring için sanal düğüm sayıları (varsayılan 1 10 50 200)")
-    parser.add_argument("--base-port", type=int, default=5000, help="ilk port (varsayılan 5000)")
+                        help="numbers of virtual nodes for the ring (default 1 10 50 200)")
+    parser.add_argument("--base-port", type=int, default=5000, help="first port (default 5000)")
     parser.add_argument("--port-sets", type=int, default=1,
-                        help="kaç farklı port kümesiyle tekrarlansın (base-port, +100, +200, ...)")
-    parser.add_argument("--small", type=int, default=3, help="küçük küme (varsayılan 3)")
-    parser.add_argument("--large", type=int, default=4, help="büyük küme (varsayılan 4)")
-    parser.add_argument("--csv", default=None, help="ham sonuçları CSV olarak da yaz")
+                        help="how many different port sets to repeat with (base-port, +100, +200, ...)")
+    parser.add_argument("--small", type=int, default=3, help="small cluster (default 3)")
+    parser.add_argument("--large", type=int, default=4, help="large cluster (default 4)")
+    parser.add_argument("--csv", default=None, help="also write the raw results as CSV")
     args = parser.parse_args()
 
     keys = make_keys(args.keys)
@@ -128,7 +127,7 @@ def main():
     for label, mode, v in configs(args.vnodes):
         for base in bases:
             n_small = make_nodes(small, base)
-            n_large = make_nodes(large, base)          # aynı sunucular + yeni(ler)
+            n_large = make_nodes(large, base)          # the same servers + the new one(s)
             up, up_between = movement(mode, v, keys, n_small, n_large)
             down, down_between = movement(mode, v, keys, n_large, n_small)
             dist = distribution(mode, v, keys, n_small)
@@ -136,13 +135,13 @@ def main():
                          "base_port": base, "up": up, "up_between": up_between,
                          "down": down, "down_between": down_between, **dist})
 
-    print(f"{args.keys} key, sunucular {HOST}:{bases[0]}..."
-          + (f", {len(bases)} port kümesi (aralık gösteriliyor)" if len(bases) > 1 else ""))
+    print(f"{args.keys} keys, servers {HOST}:{bases[0]}..."
+          + (f", {len(bases)} port sets (showing the range)" if len(bases) > 1 else ""))
 
-    # --- Tablo 1: yer değiştirme --------------------------------------------------------------
-    print(f"\n### Yer değiştiren key oranı ({small} -> {large} ve {large} -> {small} sunucu)\n")
-    print(f"| Düzen | Beklenen | {small} -> {large} | Eski sunucular arasında | "
-          f"{large} -> {small} | Eski sunucular arasında |")
+    # --- Table 1: moved keys ----------------------------------------------------------------
+    print(f"\n### Ratio of moved keys ({small} -> {large} and {large} -> {small} servers)\n")
+    print(f"| Layout | Expected | {small} -> {large} | Between old servers | "
+          f"{large} -> {small} | Between old servers |")
     print("|---|---|---|---|---|---|")
     for label, mode, v in configs(args.vnodes):
         g = [r for r in rows if r["label"] == label]
@@ -152,17 +151,17 @@ def main():
               f"{fmt_range([r['down'] for r in g])} | "
               f"{fmt_range([r['down_between'] for r in g], pct=False, digits=0)} |")
 
-    # --- Tablo 2: dağılım -------------------------------------------------------------------
+    # --- Table 2: distribution ---------------------------------------------------------------
     ideal = args.keys / small
-    print(f"\n### Dağılım ({small} sunucu, ideal pay {ideal:.0f} key)\n")
-    print("| Düzen | Sunucu başına key | En büyük / ideal | Std. sapma (idealin %'si) |")
+    print(f"\n### Distribution ({small} servers, ideal share {ideal:.0f} keys)\n")
+    print("| Layout | Keys per server | Max / ideal | Std. deviation (% of ideal) |")
     print("|---|---|---|---|")
     for label, _mode, _v in configs(args.vnodes):
         g = [r for r in rows if r["label"] == label]
         if len(g) == 1:
             per_server = " / ".join(str(c) for c in g[0]["counts"])
         else:
-            per_server = f"en küçük {min(r['min'] for r in g)}, en büyük {max(r['max'] for r in g)}"
+            per_server = f"min {min(r['min'] for r in g)}, max {max(r['max'] for r in g)}"
         print(f"| {label} | {per_server} | {fmt_range([r['max_ideal'] for r in g], pct=False, digits=2)} | "
               f"{fmt_range([r['stdev_pct'] for r in g], pct=False, digits=1)} |")
 

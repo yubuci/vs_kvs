@@ -899,4 +899,26 @@ görünüşü (Level 2: test süresi, Level 4: çöküş sonrası ilk yazma, Lev
 - `level5-election` main'e alındı (paralel VOTE/LEAD, demo düzeltmesi, Windows ölçümleri). `v4` etiketi de kondu.
 - main'de Windows 11'de tam test turu: **577 test, 504 sn, OK.** Aradaki "marked behind", "VIEW ... None",
   "not a known peer" satırları hata değil: testlerin bilerek ulaşılamaz/dolu sunucu kurduğu durumların logları.
+- README.md baştan yazıldı, **Almanca** (rapor ve teslim dili; önceden Level 1–2 Almanca, Level 3–5 Türkçeydi; "Stand: Level 2 in Arbeit"
+  gibi eski satırlar vardı). İçerik: beş level'ın özeti tablosu, kısa protokol, her level için çalıştırma
+  komutları ve "bilmeniz gerekenler", ölçüm sonuçları tablosu (Level 2–5, Linux/Windows), bütün test ve ölçüm
+  komutları, güncel proje yapısı (heartbeat/election/repair/sync/replication/ring dahil), bilinen sınırlar.
 - Kalan: ekip onayıyla `v5` etiketi (en geç 09.12), raporun Level 5 bölümleri.
+
+**Kod ve protokol İngilizceye çevrildi (06.12)**
+- Bütün Python dosyalarında Türkçe (ve birkaç Almanca) yorum, docstring, log, hata mesajı, `--help` ve
+  ekran çıktısı İngilizce yapıldı; ~420 Türkçe/Almanca isim (test adları, sınıflar, yerel değişkenler) İngilizce
+  isimlerle değiştirildi (ör. `test_dugum_eklenince_tasinan_key_yeni_dugume_gider` →
+  `test_adding_a_node_moves_keys_only_to_it`, `TestGuvenlik` → `TestSafety`, `sunucu_baslat` → `start_server`).
+  Davranış değişmedi: Linux'ta 577 test OK; measure_repair / measure_election / load_test / demo kısa denemeleri çalıştı.
+- Testlerin kontrol ettiği metinler de birlikte değişti (ör. "ulaşılamıyor" → "not reachable", "EKSİK" → "INCOMPLETE").
+- Log satırları İngilizce: "term N: became leader (k votes)" (eski "leader oldum"); `measure_repair` bu satırı
+  yeni metinle arıyor. Eski loglarla eski sürüm karşılaştırılmamalı.
+- Bilerek DEĞİŞMEYENLER: rapor grafiklerinin Almanca etiketleri (`tests/plot_figures.py`, `scripts/draw_figures.py`)
+  ve rapor ekran görüntüsü için Almanca çıktı veren `scripts/demo_rollback.py` (yorumları İngilizce); Unicode
+  testlerindeki bilinçli Türkçe karakterli veriler ("şehirçğü", "çğışöü" ...): UTF-8 / karakter sayımı bunlarla sınanıyor.
+- Komut satırı: `tests/load_test.py --tekrar` → `--repeat`. `measure_availability` CSV sütunları İngilizce
+  (layout, down, predicted, measured, same ...); yüzde biçimi "33,3 %".
+- `docs/protokol.md` tamamen İngilizce (içerik aynı, sürüm 1.4; değişiklik geçmişine not düşüldü). Dosya adı değişmedi
+  (README ve kod ona bağlantı veriyor).
+- `docs/level2_gorevler.md`, `docs/level3_gorevler.md` ve bu dosya (notlar.md) Türkçe kaldı: iç planlama belgeleri.

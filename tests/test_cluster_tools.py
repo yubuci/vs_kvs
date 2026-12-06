@@ -1,9 +1,9 @@
-"""Level 4 küme yardımcıları: stop_server, restart_server, wait_synced, --replicas.
+"""Level 4 cluster helpers: stop_server, restart_server, wait_synced, --replicas.
 
-Gerçek sunucularla (Level 3 kümesi; stop/restart Level 4'e özel değil) ve wait_synced
-için, ERR SYNCING diyen sahte bir sunucuyla sınanır.
+Tested with real servers (a Level 3 cluster; stop/restart are not specific to Level 4) and, for
+wait_synced, with a fake server that answers ERR SYNCING.
 
-Çalıştırma (depo kökünden; ~10 sn):
+Run (from the repository root; ~10 s):
     python -m unittest tests.test_cluster_tools -v
 """
 
@@ -26,10 +26,10 @@ from tests.test_sharding_cluster import HOST, free_ports, port_of
 
 
 class FakeSyncingServer:
-    """GET'e komut dosyasındaki gibi cevap veren sunucu.
+    """A server that answers GET as scripted.
 
-    answer(key, n) -> cevap satırı; n, o ana kadar gelen GET sayısı.
-    Her bağlantı ayrı thread'de (wait_synced birden çok kez bağlanabilir).
+    answer(key, n) -> answer line; n is the number of GETs received so far.
+    Every connection in its own thread (wait_synced may connect several times).
     """
 
     def __init__(self, answer):
@@ -84,16 +84,16 @@ class TestWaitSynced(unittest.TestCase):
         self.addCleanup(srv.close)
         return srv
 
-    def test_syncing_bitince_true(self):
-        # İlk 15 GET ERR SYNCING, sonra NOT_FOUND
+    def test_true_when_syncing_ends(self):
+        # The first 15 GETs get ERR SYNCING, then NOT_FOUND
         srv = self.fake(lambda key, n: ERR_SYNCING if n < 15 else "NOT_FOUND")
         t0 = time.monotonic()
         self.assertTrue(wait_synced(HOST, srv.port, timeout=5))
         self.assertGreaterEqual(srv.count, 16)
         self.assertLess(time.monotonic() - t0, 4)
 
-    def test_sahibi_olmadigi_keyleri_atlar(self):
-        # probe0..probe2 bu sunucunun değil (WRONG_NODE); probe3'ün sahibi ve hazır
+    def test_skips_unowned_keys(self):
+        # probe0..probe2 do not belong to this server (WRONG_NODE); it owns probe3 and is ready
         seen = []
         def answer(key, n):
             seen.append(key)
@@ -102,8 +102,8 @@ class TestWaitSynced(unittest.TestCase):
         self.assertTrue(wait_synced(HOST, srv.port, timeout=2))
         self.assertEqual(seen, ["probe0", "probe1", "probe2", "probe3"])
 
-    def test_wrong_node_syncing_sanilmaz(self):
-        # WRONG_NODE "hazır" demek DEĞİL: probe3 hâlâ SYNCING ise beklemeye devam
+    def test_wrong_node_is_not_taken_as_syncing(self):
+        # WRONG_NODE does NOT mean "ready": if probe3 is still SYNCING, keep waiting
         def answer(key, n):
             if key != "probe3":
                 return "ERR WRONG_NODE 5001"
@@ -112,29 +112,29 @@ class TestWaitSynced(unittest.TestCase):
         self.assertTrue(wait_synced(HOST, srv.port, timeout=5))
         self.assertGreaterEqual(srv.count, 11)
 
-    def test_hic_bitmezse_false(self):
+    def test_false_if_it_never_finishes(self):
         srv = self.fake(lambda key, n: ERR_SYNCING)
         t0 = time.monotonic()
         self.assertFalse(wait_synced(HOST, srv.port, timeout=0.6))
         self.assertLess(time.monotonic() - t0, 2.0)
 
-    def test_hicbirinin_sahibi_degil_true(self):
+    def test_true_if_owner_of_none(self):
         srv = self.fake(lambda key, n: "ERR WRONG_NODE 5001")
         self.assertTrue(wait_synced(HOST, srv.port, timeout=2, probes=8))
         self.assertEqual(srv.count, 8)
 
-    def test_sunucu_kapali_false(self):
+    def test_false_if_server_down(self):
         port = free_ports(1)[0]
         self.assertFalse(wait_synced(HOST, port, timeout=0.5))
 
 
 class TestBuildCommandReplicas(unittest.TestCase):
-    def test_replicas_komut_satirina(self):
+    def test_replicas_on_command_line(self):
         server = {"host": HOST, "port": 5000}
         cmd = build_command(server, [server], False, cluster_file="x.json", replicas=2)
         self.assertEqual(cmd[-2:], ["--replicas", "2"])
 
-    def test_replicas_yoksa_eklenmez(self):
+    def test_not_added_without_replicas(self):
         server = {"host": HOST, "port": 5000}
         cmd = build_command(server, [server], False, cluster_file="x.json")
         self.assertNotIn("--replicas", cmd)
@@ -145,14 +145,14 @@ class TestBuildCommandReplicas(unittest.TestCase):
             servers = [{"host": HOST, "port": 5000}]
             write_shard_config(path, servers)
             with open(path, encoding="utf-8") as f:
-                self.assertNotIn("replicas", json.load(f))      # Level 3 dosyası değişmedi
+                self.assertNotIn("replicas", json.load(f))      # the Level 3 file did not change
             write_shard_config(path, servers, replicas=2)
             with open(path, encoding="utf-8") as f:
                 self.assertEqual(json.load(f)["replicas"], 2)
 
 
 class TestStopRestart(unittest.TestCase):
-    """Gerçek 3 sunuculu Level 3 kümesi."""
+    """A real 3-server Level 3 cluster."""
 
     def setUp(self):
         self.ports = free_ports(3)
@@ -168,22 +168,22 @@ class TestStopRestart(unittest.TestCase):
         self.tmp.cleanup()
 
     def owned_key(self, port):
-        """Sahibi port olan bir key."""
+        """A key owned by port."""
         return next(f"k{i}" for i in range(1000) if port_of(self.place(f"k{i}")) == port)
 
     def ask(self, port, line):
         with KVClient(HOST, port, timeout=1.0) as c:
             return c.send_command(line)
 
-    def test_durdurulan_sunucuya_ulasilamaz_digerleri_calisir(self):
+    def test_stopped_server_unreachable_others_work(self):
         a, b, _ = self.ports
         stop_server(self.running, a)
         with self.assertRaises(KVError):
             self.ask(a, "STATS")
         self.assertEqual(self.ask(b, "STATS"), "STATS 0")
-        self.assertEqual(len(self.running), 3)               # liste değişmedi
+        self.assertEqual(len(self.running), 3)               # the list did not change
 
-    def test_yeniden_baslatma_ayni_ayarlarla_bos_depo(self):
+    def test_restart_same_settings_empty_store(self):
         a = self.ports[0]
         key = self.owned_key(a)
         other = self.owned_key(self.ports[1])
@@ -194,33 +194,33 @@ class TestStopRestart(unittest.TestCase):
         proc = restart_server(self.running, a, quiet=True)
 
         self.assertNotEqual(proc.pid, old_pid)
-        self.assertIs(dict((s["port"], p) for s, p in self.running)[a], proc)   # listede yenisi
-        self.assertEqual(self.ask(a, f"GET {key}"), "NOT_FOUND")    # bellek: veri gitti
-        # Aynı --cluster ile açıldı: başkasının key'ine hâlâ WRONG_NODE diyor
+        self.assertIs(dict((s["port"], p) for s, p in self.running)[a], proc)   # the new one in the list
+        self.assertEqual(self.ask(a, f"GET {key}"), "NOT_FOUND")    # memory: the data is gone
+        # Started with the same --cluster: it still answers WRONG_NODE for another server's key
         self.assertEqual(self.ask(a, f"GET {other}"), f"ERR WRONG_NODE {self.ports[1]}")
-        self.assertTrue(wait_synced(HOST, a, timeout=2))         # Level 3: SYNCING yok
+        self.assertTrue(wait_synced(HOST, a, timeout=2))         # Level 3: no SYNCING
 
-    def test_calisan_sunucu_yeniden_baslatilamaz(self):
+    def test_running_server_cannot_be_restarted(self):
         with self.assertRaises(ClusterError):
             restart_server(self.running, self.ports[0], quiet=True)
 
-    def test_bilinmeyen_port(self):
+    def test_unknown_port(self):
         with self.assertRaises(ClusterError):
             stop_server(self.running, 1)
 
-    def test_iki_kez_durdurmak_zararsiz(self):
+    def test_stopping_twice_is_harmless(self):
         stop_server(self.running, self.ports[2])
         stop_server(self.running, self.ports[2])
 
-    def test_stop_cluster_yeniden_baslatilani_da_kapatir(self):
+    def test_stop_cluster_stops_restarted_server_too(self):
         a = self.ports[0]
         stop_server(self.running, a)
         proc = restart_server(self.running, a, quiet=True)
         stop_cluster(self.running)
         self.assertIsNotNone(proc.poll())
 
-    def test_log_dosyasina_eklenir(self):
-        # Ayrı küme: log_dir ile başlat, yeniden başlatınca eski log silinmemeli
+    def test_appended_to_log_file(self):
+        # A separate cluster: start with log_dir; on restart the old log must not be deleted
         stop_cluster(self.running)
         ports = free_ports(3)
         servers = [{"host": HOST, "port": p} for p in ports]

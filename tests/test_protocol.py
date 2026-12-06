@@ -1,6 +1,6 @@
-"""common/protocol.py için birim testleri.
+"""Unit tests for common/protocol.py.
 
-Çalıştırma (depo kökünden):
+Run (from the repository root):
     python -m unittest tests.test_protocol -v
 """
 
@@ -28,12 +28,12 @@ from common.protocol import (
 
 
 class TestValidateKey(unittest.TestCase):
-    def test_gecerli(self):
+    def test_valid(self):
         self.assertIsNone(validate_key("k1"))
-        self.assertIsNone(validate_key("a" * MAX_KEY_LEN))   # tam 16
-        self.assertIsNone(validate_key("şehirçğü"))           # Türkçe karakter
+        self.assertIsNone(validate_key("a" * MAX_KEY_LEN))   # exactly 16
+        self.assertIsNone(validate_key("şehirçğü"))           # non-ASCII (Turkish) characters
 
-    def test_gecersiz(self):
+    def test_invalid(self):
         self.assertEqual(validate_key(None), ERR_KEY)
         self.assertEqual(validate_key(""), ERR_KEY)
         self.assertEqual(validate_key("a" * (MAX_KEY_LEN + 1)), ERR_KEY)  # 17
@@ -42,12 +42,12 @@ class TestValidateKey(unittest.TestCase):
 
 
 class TestValidateValue(unittest.TestCase):
-    def test_gecerli(self):
+    def test_valid(self):
         self.assertIsNone(validate_value("x"))
-        self.assertIsNone(validate_value("x" * MAX_VALUE_LEN))  # tam 4080
-        self.assertIsNone(validate_value("merhaba dünya "))      # boşluk serbest
+        self.assertIsNone(validate_value("x" * MAX_VALUE_LEN))  # exactly 4080
+        self.assertIsNone(validate_value("hello world "))      # spaces are allowed
 
-    def test_gecersiz(self):
+    def test_invalid(self):
         self.assertEqual(validate_value(None), ERR_VALUE)
         self.assertEqual(validate_value(""), ERR_VALUE)
         self.assertEqual(validate_value("x" * (MAX_VALUE_LEN + 1)), ERR_VALUE)  # 4081
@@ -55,31 +55,31 @@ class TestValidateValue(unittest.TestCase):
 
 
 class TestParseLine(unittest.TestCase):
-    def test_set_basit(self):
-        r = parse_line("SET k1 merhaba\n")
+    def test_set_simple(self):
+        r = parse_line("SET k1 hello\n")
         self.assertTrue(r.ok)
-        self.assertEqual((r.cmd, r.key, r.value), (CMD_SET, "k1", "merhaba"))
+        self.assertEqual((r.cmd, r.key, r.value), (CMD_SET, "k1", "hello"))
 
-    def test_set_bosluklu_value(self):
-        r = parse_line("SET k1 merhaba güzel dünya")
-        self.assertEqual(r.value, "merhaba güzel dünya")
+    def test_set_value_with_spaces(self):
+        r = parse_line("SET k1 hello beautiful world")
+        self.assertEqual(r.value, "hello beautiful world")
 
-    def test_value_bosluklari_korunur(self):
-        # Ayırıcıdan sonraki ek boşluk ve sondaki boşluk value'ya aittir
-        r = parse_line("SET k1  iki boşluk \r\n")
-        self.assertEqual(r.value, " iki boşluk ")
+    def test_value_spaces_are_kept(self):
+        # The extra space after the separator and the trailing space belong to the value
+        r = parse_line("SET k1  two spaces \r\n")
+        self.assertEqual(r.value, " two spaces ")
 
-    def test_crlf_atilir(self):
+    def test_crlf_is_removed(self):
         r = parse_line("GET k1\r\n")
         self.assertEqual((r.cmd, r.key), (CMD_GET, "k1"))
 
-    def test_kucuk_harf_komut(self):
+    def test_lowercase_command_name(self):
         r = parse_line("set k1 v")
         self.assertEqual(r.cmd, CMD_SET)
         r = parse_line("stats")
         self.assertEqual(r.cmd, CMD_STATS)
 
-    def test_key_buyuk_kucuk_harf_korunur(self):
+    def test_key_case_is_kept(self):
         self.assertEqual(parse_line("GET Key1").key, "Key1")
 
     def test_get(self):
@@ -91,31 +91,31 @@ class TestParseLine(unittest.TestCase):
         self.assertTrue(r.ok)
         self.assertEqual(r.cmd, CMD_STATS)
 
-    def test_hatalar(self):
-        # docs/protokol.md, bölüm 3 "Eksik ve fazla argümanlar" + örnek oturum
-        durumlar = {
+    def test_errors(self):
+        # docs/protokol.md, section 3 "missing and extra arguments" + example session
+        states = {
             "": ERR_UNKNOWN,
             "\r\n": ERR_UNKNOWN,
             "HELLO": ERR_UNKNOWN,
-            "STATS fazla": ERR_UNKNOWN,
+            "STATS extra": ERR_UNKNOWN,
             "GET": ERR_KEY,
             "GET ": ERR_KEY,
-            "GET k1 fazla": ERR_KEY,
+            "GET k1 extra": ERR_KEY,
             "SET": ERR_KEY,
             "SET k1": ERR_VALUE,
-            "SET k1 ": ERR_VALUE,                       # boş value
-            "SET  k1 v": ERR_KEY,                       # çift boşluk -> boş key
-            "SET bu_key_17_karakte x": ERR_KEY,         # 17 karakter (örnek oturumdaki)
-            "SET " + "a" * 17: ERR_KEY,                 # value yok ama önce key kontrol edilir
+            "SET k1 ": ERR_VALUE,                       # empty value
+            "SET  k1 v": ERR_KEY,                       # double space -> empty key
+            "SET this_key_17_chars x": ERR_KEY,         # 17 characters (from the example session)
+            "SET " + "a" * 17: ERR_KEY,                 # no value, but the key is checked first
             "SET k1 " + "x" * (MAX_VALUE_LEN + 1): ERR_VALUE,
         }
-        for satir, beklenen in durumlar.items():
-            with self.subTest(satir=satir[:40]):
-                r = parse_line(satir)
+        for line, expected in states.items():
+            with self.subTest(line=line[:40]):
+                r = parse_line(line)
                 self.assertFalse(r.ok)
-                self.assertEqual(r.error, beklenen)
+                self.assertEqual(r.error, expected)
 
-    def test_sinirda_gecerli(self):
+    def test_valid_at_the_limit(self):
         r = parse_line("SET " + "a" * MAX_KEY_LEN + " " + "x" * MAX_VALUE_LEN)
         self.assertTrue(r.ok)
 
@@ -123,29 +123,29 @@ class TestParseLine(unittest.TestCase):
 
 class TestReadLine(unittest.TestCase):
     @staticmethod
-    def akis(metin: str) -> io.StringIO:
-        # Soket makefile(newline="\n") ile aynı davranış: \r çevrilmez
-        return io.StringIO(metin, newline="\n")
+    def flow(text: str) -> io.StringIO:
+        # Same behaviour as the socket's makefile(newline="\n"): \r is not translated
+        return io.StringIO(text, newline="\n")
 
-    def test_birden_fazla_satir(self):
-        s = self.akis("SET a 1\nGET a\r\n")
+    def test_several_lines(self):
+        s = self.flow("SET a 1\nGET a\r\n")
         self.assertEqual(read_line(s), "SET a 1")
         self.assertEqual(read_line(s), "GET a")
         self.assertIsNone(read_line(s))   # EOF
 
-    def test_son_satir_newline_olmadan(self):
-        self.assertEqual(read_line(self.akis("STATS")), "STATS")
+    def test_last_line_without_newline(self):
+        self.assertEqual(read_line(self.flow("STATS")), "STATS")
 
-    def test_sinirda(self):
-        satir = "x" * MAX_LINE_LEN
-        self.assertEqual(read_line(self.akis(satir + "\n")), satir)
-        self.assertEqual(read_line(self.akis(satir + "\r\n")), satir)
+    def test_at_the_limit(self):
+        line = "x" * MAX_LINE_LEN
+        self.assertEqual(read_line(self.flow(line + "\n")), line)
+        self.assertEqual(read_line(self.flow(line + "\r\n")), line)
 
-    def test_cok_uzun(self):
+    def test_too_long(self):
         with self.assertRaises(LineTooLongError):
-            read_line(self.akis("x" * (MAX_LINE_LEN + 1) + "\n"))
+            read_line(self.flow("x" * (MAX_LINE_LEN + 1) + "\n"))
         with self.assertRaises(LineTooLongError):
-            read_line(self.akis("x" * (MAX_LINE_LEN + 50) + "\n"))
+            read_line(self.flow("x" * (MAX_LINE_LEN + 50) + "\n"))
 
 
 class TestFormat(unittest.TestCase):
@@ -158,23 +158,23 @@ class TestFormat(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Level 2 (protokol sürümü 1.1)
-# Kararlar: seq = yalnızca ASCII rakam, >= 1; port = aynı kural, <= 65535;
-#           REPL kontrol sırası = komut, seq, key, value; argümansız "SYNC" -> ERR UNKNOWN
+# Level 2 (protocol version 1.1)
+# Decisions: seq = ASCII digits only, >= 1; port = the same rule, <= 65535;
+#            REPL order of checks = command, seq, key, value; "SYNC" without argument -> ERR UNKNOWN
 # ---------------------------------------------------------------------------
 
 class TestParsePositiveInt(unittest.TestCase):
-    """seq ve port'un ortak ayrıştırıcısı. Özel (_) bir fonksiyonu doğrudan test ediyoruz,
-    çünkü tüm katı-sayı kuralları burada toplanıyor: tek yerde, tek test sınıfı."""
+    """The common parser for seq and port. We test a private (_) function directly because all
+    the strict-number rules are collected here: one place, one test class."""
 
     def test_valid(self):
         self.assertEqual(_parse_positive_int("1"), 1)
         self.assertEqual(_parse_positive_int("42"), 42)
-        self.assertEqual(_parse_positive_int("007"), 7)                      # baştaki sıfır: bilinçli hoşgörü
-        self.assertEqual(_parse_positive_int(str(2**63 - 1)), 2**63 - 1)    # çok büyük seq sorun değil
+        self.assertEqual(_parse_positive_int("007"), 7)                      # leading zero: deliberate tolerance
+        self.assertEqual(_parse_positive_int(str(2**63 - 1)), 2**63 - 1)    # a very large seq is no problem
 
     def test_invalid(self):
-        # int() bunların hepsini kabul eder (ya da isdigit() True döner); bizim kuralımız reddeder
+        # int() accepts all of these (or isdigit() returns True); our rule rejects them
         for text in ["", "0", "-1", "+7", " 7", "7 ", "1_000", "abc", "7.0", "٧", "١٢", "²"]:
             with self.subTest(text=text):
                 self.assertIsNone(_parse_positive_int(text))
@@ -186,14 +186,14 @@ class TestParsePositiveInt(unittest.TestCase):
 
 class TestParseLineRepl(unittest.TestCase):
     def test_valid_with_spaced_value(self):
-        r = parse_line("REPL 7 k1 merhaba güzel dünya")
+        r = parse_line("REPL 7 k1 hello beautiful world")
         self.assertTrue(r.ok)
-        self.assertEqual((r.cmd, r.seq, r.key, r.value), (CMD_REPL, 7, "k1", "merhaba güzel dünya"))
+        self.assertEqual((r.cmd, r.seq, r.key, r.value), (CMD_REPL, 7, "k1", "hello beautiful world"))
         self.assertIsNone(r.port)
 
     def test_value_spaces_preserved_and_crlf_removed(self):
-        r = parse_line("REPL 7 k1  iki boşluk \r\n")
-        self.assertEqual(r.value, " iki boşluk ")
+        r = parse_line("REPL 7 k1  two spaces \r\n")
+        self.assertEqual(r.value, " two spaces ")
 
     def test_lowercase_command(self):
         self.assertEqual(parse_line("repl 7 k1 v").cmd, CMD_REPL)
@@ -206,22 +206,22 @@ class TestParseLineRepl(unittest.TestCase):
 
     def test_invalid_seq(self):
         for line in ["REPL 0 k1 v", "REPL -1 k1 v", "REPL abc k1 v", "REPL +7 k1 v",
-                     "REPL 1_000 k1 v", "REPL ٧ k1 v", "REPL  k1 v"]:   # son: boş seq
+                     "REPL 1_000 k1 v", "REPL ٧ k1 v", "REPL  k1 v"]:   # last: empty seq
             with self.subTest(line=line):
                 r = parse_line(line)
                 self.assertFalse(r.ok)
                 self.assertEqual(r.error, ERR_UNKNOWN)
 
     def test_missing_fields(self):
-        durumlar = {
-            "REPL": ERR_UNKNOWN,         # seq yok
-            "REPL 7": ERR_KEY,           # key yok
-            "REPL 7 k1": ERR_VALUE,      # value yok
-            "REPL 7 k1 ": ERR_VALUE,     # boş value
+        states = {
+            "REPL": ERR_UNKNOWN,         # no seq
+            "REPL 7": ERR_KEY,           # no key
+            "REPL 7 k1": ERR_VALUE,      # no value
+            "REPL 7 k1 ": ERR_VALUE,     # empty value
         }
-        for line, beklenen in durumlar.items():
+        for line, expected in states.items():
             with self.subTest(line=line):
-                self.assertEqual(parse_line(line).error, beklenen)
+                self.assertEqual(parse_line(line).error, expected)
 
     def test_bad_key(self):
         self.assertEqual(parse_line("REPL 7 " + "a" * (MAX_KEY_LEN + 1) + " v").error, ERR_KEY)
@@ -231,8 +231,8 @@ class TestParseLineRepl(unittest.TestCase):
 
     def test_check_order_is_seq_then_key_then_value(self):
         long_key = "a" * (MAX_KEY_LEN + 1)
-        self.assertEqual(parse_line("REPL abc " + long_key + " ").error, ERR_UNKNOWN)   # seq key'den önce
-        self.assertEqual(parse_line("REPL 7 " + long_key).error, ERR_KEY)               # key value'dan önce
+        self.assertEqual(parse_line("REPL abc " + long_key + " ").error, ERR_UNKNOWN)   # seq before key
+        self.assertEqual(parse_line("REPL 7 " + long_key).error, ERR_KEY)               # key before value
 
 
 class TestParseLineSync(unittest.TestCase):
@@ -252,42 +252,42 @@ class TestParseLineSync(unittest.TestCase):
                 self.assertEqual(parse_line(line).error, ERR_UNKNOWN)
 
     def test_bare_sync_and_extra_arguments(self):
-        # Sürüm 1.0'da "SYNC" geçerliydi; 1.1'de port şart (kasıtlı kırılma, protokol.md'de yazılı)
-        for line in ["SYNC", "SYNC 5001 fazla", "SYNC 5001 "]:
+        # In version 1.0 "SYNC" was valid; in 1.1 the port is required (deliberate break, documented in protokol.md)
+        for line in ["SYNC", "SYNC 5001 extra", "SYNC 5001 "]:
             with self.subTest(line=line):
                 self.assertEqual(parse_line(line).error, ERR_UNKNOWN)
 
 
 class TestLineLength(unittest.TestCase):
     def test_longest_repl_and_entry_fit_in_max_line_len(self):
-        # En kötü durum: 19 haneli seq (2**63 - 1), 16 karakterlik key, 4080 karakterlik value
+        # Worst case: 19-digit seq (2**63 - 1), 16-character key, 4080-character value
         seq, key, value = 2**63 - 1, "k" * MAX_KEY_LEN, "v" * MAX_VALUE_LEN
         repl = format_repl(seq, key, value)
         entry = format_entry(seq, key, value)
         self.assertEqual(len(repl), 5 + 19 + 1 + 16 + 1 + 4080)     # "REPL " + seq + " " + key + " " + value
-        self.assertEqual(len(entry), 6 + 19 + 1 + 16 + 1 + 4080)    # "ENTRY " biraz daha uzun
+        self.assertEqual(len(entry), 6 + 19 + 1 + 16 + 1 + 4080)    # "ENTRY " is a bit longer
         self.assertLessEqual(len(repl), MAX_LINE_LEN)
         self.assertLessEqual(len(entry), MAX_LINE_LEN)
-        self.assertTrue(parse_line(repl).ok)                        # ve sunucu bu satırı gerçekten kabul eder
+        self.assertTrue(parse_line(repl).ok)                        # and the server really accepts this line
         self.assertIsNotNone(parse_entry(entry))
 
 
 class TestRoundTrips(unittest.TestCase):
     def test_format_strings_match_the_spec(self):
-        self.assertEqual(format_repl(7, "k1", "merhaba dünya"), "REPL 7 k1 merhaba dünya")
+        self.assertEqual(format_repl(7, "k1", "hello world"), "REPL 7 k1 hello world")
         self.assertEqual(format_sync(5001), "SYNC 5001")
-        self.assertEqual(format_entry(7, "k1", "merhaba dünya"), "ENTRY 7 k1 merhaba dünya")
+        self.assertEqual(format_entry(7, "k1", "hello world"), "ENTRY 7 k1 hello world")
         self.assertEqual(format_not_primary(5000), "ERR NOT_PRIMARY 5000")
         self.assertEqual(format_wrong_node(5001), "ERR WRONG_NODE 5001")   # Level 3
 
     def test_repl_round_trip(self):
-        for value in ["merhaba", "merhaba güzel dünya", " başta ve sonda boşluk ", "şğüçöı İ"]:
+        for value in ["hello", "hello beautiful world", " leading and trailing spaces ", "şğüçöı İ"]:
             with self.subTest(value=value):
                 r = parse_line(format_repl(7, "k1", value))
                 self.assertEqual((r.seq, r.key, r.value), (7, "k1", value))
 
     def test_entry_round_trip(self):
-        for value in ["merhaba", "iki  boşluk", " başta ve sonda boşluk ", "şğüçöı İ"]:
+        for value in ["hello", "two  spaces", " leading and trailing spaces ", "şğüçöı İ"]:
             with self.subTest(value=value):
                 self.assertEqual(parse_entry(format_entry(9, "k2", value)), (9, "k2", value))
 
@@ -298,18 +298,18 @@ class TestRoundTrips(unittest.TestCase):
 
 class TestParseEntry(unittest.TestCase):
     def test_valid_line(self):
-        self.assertEqual(parse_entry("ENTRY 7 k1 merhaba dünya"), (7, "k1", "merhaba dünya"))
+        self.assertEqual(parse_entry("ENTRY 7 k1 hello world"), (7, "k1", "hello world"))
 
     def test_end_returns_none(self):
-        # parse_entry "END"i bozuk satırdan ayıramaz: çağıran önce RESP_END'i kontrol eder
+        # parse_entry cannot tell "END" from a broken line: the caller checks RESP_END first
         self.assertEqual(RESP_END, "END")
         self.assertIsNone(parse_entry("END"))
 
     def test_broken_lines_return_none(self):
-        bozuklar = ["", "ENTRY", "ENTRY 7 k1", "ENTRY 7 k1 ", "ENTRY x k1 v", "ENTRY 0 k1 v",
+        broken_answers = ["", "ENTRY", "ENTRY 7 k1", "ENTRY 7 k1 ", "ENTRY x k1 v", "ENTRY 0 k1 v",
                     "REPL 7 k1 v", "ENTRY 7 " + "a" * (MAX_KEY_LEN + 1) + " v",
                     "ENTRY 7 k1 " + "x" * (MAX_VALUE_LEN + 1)]
-        for line in bozuklar:
+        for line in broken_answers:
             with self.subTest(line=line[:40]):
                 self.assertIsNone(parse_entry(line))
 
@@ -327,7 +327,7 @@ class TestParseNotPrimary(unittest.TestCase):
 
     def test_bad_port(self):
         for response in ["ERR NOT_PRIMARY abc", "ERR NOT_PRIMARY 0", "ERR NOT_PRIMARY 70000",
-                         "ERR NOT_PRIMARY -5", "ERR NOT_PRIMARY 5000 fazla"]:
+                         "ERR NOT_PRIMARY -5", "ERR NOT_PRIMARY 5000 extra"]:
             with self.subTest(response=response):
                 self.assertIsNone(parse_not_primary(response))
 
@@ -396,63 +396,63 @@ class TestErrSyncing(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Level 5 (protokol 1.4): PING, VOTE, LEAD, VIEW, LEADER
+# Level 5 (protocol 1.4): PING, VOTE, LEAD, VIEW, LEADER
 # ---------------------------------------------------------------------------
 
-# Her Level 5 isteği için ortak bozuk biçimler: hepsi ERR UNKNOWN olmalı
+# Common broken formats for every Level 5 request: all must be ERR UNKNOWN
 BAD_NUMBERS = ["0", "-1", "+7", "7.0", "1_000", "\u0667", " 7", "", "abc"]
 
 
 class TestParsePing(unittest.TestCase):
 
-    def test_gecerli(self):
+    def test_valid(self):
         req = parse_line("PING 5001")
         self.assertTrue(req.ok)
         self.assertEqual((req.cmd, req.port), (CMD_PING, 5001))
 
-    def test_buyuk_kucuk_harf_fark_etmez(self):
-        # Genel kural (protokol 1.0): komut adlarında büyük/küçük harf fark etmez
+    def test_case_insensitive(self):
+        # General rule (protocol 1.0): command names are case-insensitive
         self.assertEqual(parse_line("ping 5001").cmd, CMD_PING)
 
-    def test_crlf_ile(self):
+    def test_with_crlf(self):
         self.assertEqual(parse_line("PING 5001\r\n").port, 5001)
 
-    def test_eksik_ve_fazla_arguman(self):
+    def test_missing_and_extra_arguments(self):
         for line in ("PING", "PING 5001 5002", "PING 5001 ", "PING  5001"):
             with self.subTest(line=line):
                 self.assertEqual(parse_line(line).error, ERR_UNKNOWN)
 
-    def test_gecersiz_port(self):
+    def test_invalid_port(self):
         for port in BAD_NUMBERS + ["65536", "99999"]:
             with self.subTest(port=port):
                 self.assertEqual(parse_line(f"PING {port}").error, ERR_UNKNOWN)
 
-    def test_port_sinirlari(self):
+    def test_port_limits(self):
         self.assertEqual(parse_line("PING 1").port, 1)
         self.assertEqual(parse_line(f"PING {MAX_PORT}").port, MAX_PORT)
 
 
 class TestParseVoteLead(unittest.TestCase):
-    """VOTE ve LEAD aynı biçimde: '<KOMUT> <term> <port>'."""
+    """VOTE and LEAD have the same format: '<COMMAND> <term> <port>'."""
 
-    def test_gecerli(self):
+    def test_valid(self):
         for cmd in (CMD_VOTE, CMD_LEAD):
             with self.subTest(cmd=cmd):
                 req = parse_line(f"{cmd} 3 5001")
                 self.assertTrue(req.ok)
                 self.assertEqual((req.cmd, req.term, req.port), (cmd, 3, 5001))
 
-    def test_buyuk_term(self):
-        # term zamanla büyür; üst sınırı yok
+    def test_large_term(self):
+        # the term grows over time; it has no upper limit
         self.assertEqual(parse_line("LEAD 123456789 5000").term, 123456789)
 
-    def test_term_sifir_gecersiz(self):
-        # Başlangıç term'i 0; bir aday term'i artırarak (>= 1) gönderir. 0 hiçbir zaman gönderilmez.
+    def test_term_zero_invalid(self):
+        # The initial term is 0; a candidate sends its term after incrementing it (>= 1). 0 is never sent.
         for cmd in (CMD_VOTE, CMD_LEAD):
             with self.subTest(cmd=cmd):
                 self.assertEqual(parse_line(f"{cmd} 0 5000").error, ERR_UNKNOWN)
 
-    def test_gecersiz_sayilar(self):
+    def test_invalid_numbers(self):
         for cmd in (CMD_VOTE, CMD_LEAD):
             for bad in BAD_NUMBERS:
                 with self.subTest(cmd=cmd, term=bad):
@@ -460,10 +460,10 @@ class TestParseVoteLead(unittest.TestCase):
                 with self.subTest(cmd=cmd, port=bad):
                     self.assertEqual(parse_line(f"{cmd} 3 {bad}").error, ERR_UNKNOWN)
 
-    def test_port_ust_siniri(self):
+    def test_port_upper_limit(self):
         self.assertEqual(parse_line("VOTE 3 65536").error, ERR_UNKNOWN)
 
-    def test_eksik_ve_fazla_arguman(self):
+    def test_missing_and_extra_arguments(self):
         for line in ("VOTE", "VOTE 3", "VOTE 3 5000 x", "LEAD 3 5000 ", "LEAD  3 5000"):
             with self.subTest(line=line):
                 self.assertEqual(parse_line(line).error, ERR_UNKNOWN)
@@ -471,34 +471,34 @@ class TestParseVoteLead(unittest.TestCase):
 
 class TestParseView(unittest.TestCase):
 
-    def test_gecerli(self):
+    def test_valid(self):
         req = parse_line("VIEW 3001 5000,5002")
         self.assertTrue(req.ok)
         self.assertEqual((req.cmd, req.view_id, req.members), (CMD_VIEW, 3001, (5000, 5002)))
 
-    def test_tek_uye(self):
+    def test_single_member(self):
         self.assertEqual(parse_line("VIEW 7 5000").members, (5000,))
 
-    def test_sira_korunur(self):
-        # Ayrıştırıcı sıralamaz; sırayı yorumlamak alanın (ViewManager) işi
+    def test_order_is_kept(self):
+        # The parser does not sort; interpreting the order is the job of the receiving side (ViewManager)
         self.assertEqual(parse_line("VIEW 7 5002,5000,5001").members, (5002, 5000, 5001))
 
-    def test_uyeler_tuple(self):
-        # Request frozen: üye listesi de sonradan değiştirilemesin
+    def test_members_tuple(self):
+        # Request is frozen: the member list cannot be changed afterwards either
         self.assertIsInstance(parse_line("VIEW 7 5000,5001").members, tuple)
 
-    def test_gecersiz_uye_listesi(self):
+    def test_invalid_member_list(self):
         for members in ("", ",", "5000,", ",5000", "5000,,5001", "5000, 5001", "5000;5001",
                         "5000,5000", "5000,abc", "5000,0", "5000,65536", "5000,+5001"):
             with self.subTest(members=members):
                 self.assertEqual(parse_line(f"VIEW 7 {members}").error, ERR_UNKNOWN)
 
-    def test_gecersiz_view_id(self):
+    def test_invalid_view_id(self):
         for bad in BAD_NUMBERS:
             with self.subTest(view_id=bad):
                 self.assertEqual(parse_line(f"VIEW {bad} 5000").error, ERR_UNKNOWN)
 
-    def test_eksik_ve_fazla_arguman(self):
+    def test_missing_and_extra_arguments(self):
         for line in ("VIEW", "VIEW 7", "VIEW 7 5000 5001", "VIEW 7 5000 "):
             with self.subTest(line=line):
                 self.assertEqual(parse_line(line).error, ERR_UNKNOWN)
@@ -506,51 +506,51 @@ class TestParseView(unittest.TestCase):
 
 class TestParseLeader(unittest.TestCase):
 
-    def test_gecerli(self):
+    def test_valid(self):
         req = parse_line("LEADER")
         self.assertTrue(req.ok)
         self.assertEqual(req.cmd, CMD_LEADER)
 
-    def test_arguman_almaz(self):
+    def test_takes_no_argument(self):
         for line in ("LEADER 5000", "LEADER ", "LEADER x"):
             with self.subTest(line=line):
                 self.assertEqual(parse_line(line).error, ERR_UNKNOWN)
 
-    def test_lead_ile_karismaz(self):
-        # "LEAD" ile "LEADER" ayrı komutlar: biri diğerinin ön eki diye karışmamalı
+    def test_not_confused_with_lead(self):
+        # "LEAD" and "LEADER" are different commands: one being a prefix of the other must not confuse them
         self.assertEqual(parse_line("LEADER").cmd, CMD_LEADER)
         self.assertEqual(parse_line("LEAD 1 5000").cmd, CMD_LEAD)
         self.assertEqual(parse_line("LEADE 1 5000").error, ERR_UNKNOWN)
 
 
-class TestLevel5EskiIstekleriBozmaz(unittest.TestCase):
-    """Yeni alanlar (term, view_id, members) en sonda ve varsayılanlı: eski istekler aynen."""
+class TestLevel5KeepsOldRequests(unittest.TestCase):
+    """The new fields (term, view_id, members) are at the end and have defaults: old requests stay the same."""
 
-    def test_eski_isteklerde_yeni_alanlar_none(self):
+    def test_new_fields_none_in_old_requests(self):
         for line in ("SET k v", "GET k", "STATS", "REPL 1 k v", "SYNC 5001"):
             with self.subTest(line=line):
                 req = parse_line(line)
                 self.assertTrue(req.ok)
                 self.assertEqual((req.term, req.view_id, req.members), (None, None, None))
 
-    def test_level5_isteklerinde_key_yok(self):
+    def test_level5_requests_have_no_key(self):
         for line in ("PING 5000", "VOTE 1 5000", "LEAD 1 5000", "VIEW 1 5000", "LEADER"):
             with self.subTest(line=line):
                 req = parse_line(line)
                 self.assertEqual((req.key, req.value, req.seq), (None, None, None))
 
-    def test_cevaplar_istek_degildir(self):
-        # Bir sunucuya yanlışlıkla cevap satırı gelirse ERR UNKNOWN (ERR SYNCING testindeki gibi)
+    def test_answers_are_not_requests(self):
+        # If a server receives an answer line by mistake: ERR UNKNOWN (as in the ERR SYNCING test)
         for line in ("PONG", "VOTE_OK 3", "VOTE_NO 3", "OK 3", "ERR STALE 3", "LEADER 3 5000",
                      "LEADER NONE 3"):
             with self.subTest(line=line):
                 self.assertEqual(parse_line(line).error, ERR_UNKNOWN)
 
 
-class TestLevel5Cevaplar(unittest.TestCase):
+class TestLevel5Answers(unittest.TestCase):
 
-    def test_sabit_metinler(self):
-        # Metinler sözleşmenin parçası: iki taraf == ile karşılaştırıyor
+    def test_fixed_texts(self):
+        # The texts are part of the contract: both sides compare with ==
         self.assertEqual(RESP_PONG, "PONG")
         self.assertEqual(ERR_STALE, "ERR STALE")
         self.assertEqual(format_vote_reply(True, 3), "VOTE_OK 3")
@@ -560,26 +560,26 @@ class TestLevel5Cevaplar(unittest.TestCase):
         self.assertEqual(format_leader(3, 5001), "LEADER 3 5001")
         self.assertEqual(format_leader(0, None), "LEADER NONE 0")
 
-    def test_vote_cevabi(self):
+    def test_vote_answer(self):
         self.assertEqual(parse_vote_reply("VOTE_OK 3"), (True, 3))
         self.assertEqual(parse_vote_reply("VOTE_NO 4"), (False, 4))
 
-    def test_bozuk_vote_cevabi_oy_sayilmaz(self):
-        # None = oy yok. Aday bozuk bir cevabı asla "evet" saymamalı
+    def test_broken_vote_answer_is_not_a_vote(self):
+        # None = no vote. A candidate must never count a broken answer as "yes"
         for resp in ("VOTE_OK", "VOTE_OK 0", "VOTE_OK x", "VOTE_OK 3 x", "VOTE_OK  3", "vote_ok 3",
                      "OK 3", "ERR UNKNOWN", "", "VOTE_YES 3"):
             with self.subTest(resp=resp):
                 self.assertIsNone(parse_vote_reply(resp))
 
-    def test_lead_cevabi(self):
+    def test_lead_answer(self):
         self.assertEqual(parse_lead_reply("OK 3"), (True, 3))
         self.assertEqual(parse_lead_reply("ERR STALE 4"), (False, 4))
         for resp in ("OK", "OK 0", "ERR STALE", "ERR STALE x", "ERR UNKNOWN", "PONG"):
             with self.subTest(resp=resp):
                 self.assertIsNone(parse_lead_reply(resp))
 
-    def test_duz_ok_lead_cevabi_degil(self):
-        # SET'in "OK"'u term taşımıyor; LEAD kabulü sayılmamalı
+    def test_plain_ok_is_not_a_lead_answer(self):
+        # The "OK" of SET carries no term; it must not count as a LEAD acceptance
         self.assertEqual(RESP_OK, "OK")
         self.assertIsNone(parse_lead_reply(RESP_OK))
 
@@ -590,32 +590,32 @@ class TestLevel5Cevaplar(unittest.TestCase):
             with self.subTest(resp=resp):
                 self.assertIsNone(parse_stale(resp))
 
-    def test_stale_yonlendirme_sanilmaz(self):
-        # Client her cevapta parse_wrong_node çağırıyor: STALE bir yönlendirme değil
+    def test_stale_is_not_taken_as_redirect(self):
+        # The client calls parse_wrong_node on every answer: STALE is not a redirect
         self.assertIsNone(parse_wrong_node("ERR STALE 5001"))
         self.assertIsNone(parse_not_primary("ERR STALE 5001"))
 
-    def test_stale_diger_hatalardan_farkli(self):
+    def test_stale_differs_from_other_errors(self):
         self.assertNotIn(ERR_STALE, {ERR_KEY, ERR_VALUE, ERR_FULL, ERR_UNKNOWN, ERR_NOT_PRIMARY,
                                      ERR_WRONG_NODE, ERR_SYNCING})
 
-    def test_leader_cevabi(self):
+    def test_leader_answer(self):
         self.assertEqual(parse_leader("LEADER 3 5001"), (3, 5001))
         self.assertEqual(parse_leader("LEADER NONE 3"), (3, None))
-        self.assertEqual(parse_leader("LEADER NONE 0"), (0, None))     # henüz seçim olmadı
+        self.assertEqual(parse_leader("LEADER NONE 0"), (0, None))     # no election yet
         self.assertEqual(parse_leader("LEADER 0 5001"), (0, 5001))
 
-    def test_bozuk_leader_cevabi(self):
+    def test_broken_leader_answer(self):
         for resp in ("LEADER", "LEADER 3", "LEADER 3 5001 x", "LEADER NONE", "LEADER NONE x",
                      "LEADER x 5001", "LEADER 3 65536", "LEADER -1 5001", "LEADER 3 none", "PONG"):
             with self.subTest(resp=resp):
                 self.assertIsNone(parse_leader(resp))
 
 
-class TestLevel5GidisDonus(unittest.TestCase):
-    """format_* ne yazıyorsa parse_* aynısını geri okumalı (iki ucun aynı kuralı kullandığının kanıtı)."""
+class TestLevel5RoundTrip(unittest.TestCase):
+    """Whatever format_* writes, parse_* must read back the same (proof that both ends use the same rule)."""
 
-    def test_istekler(self):
+    def test_requests(self):
         cases = [
             (format_ping(5000), (CMD_PING, None, None, 5000, None)),
             (format_vote(3, 5001), (CMD_VOTE, 3, None, 5001, None)),
@@ -628,7 +628,7 @@ class TestLevel5GidisDonus(unittest.TestCase):
                 self.assertTrue(req.ok)
                 self.assertEqual((req.cmd, req.term, req.view_id, req.port, req.members), expected)
 
-    def test_cevaplar(self):
+    def test_answers(self):
         for granted in (True, False):
             self.assertEqual(parse_vote_reply(format_vote_reply(granted, 7)), (granted, 7))
             self.assertEqual(parse_lead_reply(format_lead_reply(granted, 7)), (granted, 7))
@@ -636,13 +636,13 @@ class TestLevel5GidisDonus(unittest.TestCase):
         self.assertEqual(parse_leader(format_leader(7, None)), (7, None))
         self.assertEqual(parse_stale(format_stale(42)), 42)
 
-    def test_bos_view_yazilamaz(self):
-        # Üyesiz bir view parse_line'da geçersiz; yazan taraf onu hiç üretmemeli
+    def test_empty_view_cannot_be_written(self):
+        # A view without members is invalid in parse_line; the writing side must never produce it
         with self.assertRaises(ValueError):
             format_view(1, [])
 
-    def test_16_uyeli_view_satira_sigar(self):
-        # En büyük küme (16 sunucu, 5 haneli portlar) bile MAX_LINE_LEN'in çok altında
+    def test_16_member_view_fits_in_a_line(self):
+        # Even the largest cluster (16 servers, 5-digit ports) is far below MAX_LINE_LEN
         line = format_view(999999, list(range(60000, 60016)))
         self.assertLess(len(line), MAX_LINE_LEN)
         self.assertEqual(len(parse_line(line).members), 16)

@@ -57,15 +57,15 @@ def free_port():
 
 
 class TestParseAddr(unittest.TestCase):
-    def test_gecerli(self):
+    def test_valid(self):
         self.assertEqual(parse_addr("127.0.0.1:5001"), ("127.0.0.1", 5001))   # port is an int
         self.assertEqual(parse_addr("localhost:80"), ("localhost", 80))
 
-    def test_gecersiz(self):
-        for metin in ["bozuk", "127.0.0.1", "127.0.0.1:", "127.0.0.1:abc", ""]:
-            with self.subTest(metin=metin):
+    def test_invalid(self):
+        for text in ["broken", "127.0.0.1", "127.0.0.1:", "127.0.0.1:abc", ""]:
+            with self.subTest(text=text):
                 with self.assertRaises(ValueError):
-                    parse_addr(metin)
+                    parse_addr(text)
 
     def test_peers(self):
         self.assertEqual(parse_peers("127.0.0.1:5001,127.0.0.1:5002"),
@@ -74,30 +74,30 @@ class TestParseAddr(unittest.TestCase):
                          [("127.0.0.1", 5001), ("127.0.0.1", 5002)])
         self.assertEqual(parse_peers(""), [])
         with self.assertRaises(ValueError):
-            parse_peers("127.0.0.1:5001,bozuk")
+            parse_peers("127.0.0.1:5001,broken")
 
 
-class TestExecuteRolsuz(unittest.TestCase):
+class TestExecuteWithoutRole(unittest.TestCase):
     """Without a role the server behaves exactly like Level 1."""
 
     def setUp(self):
         self.node = Node(Store())
 
     def test_set_get_stats(self):
-        self.assertEqual(execute(self.node, "SET k1 merhaba dünya"), "OK")
-        self.assertEqual(execute(self.node, "GET k1"), "VALUE merhaba dünya")
-        self.assertEqual(execute(self.node, "GET yok"), "NOT_FOUND")
+        self.assertEqual(execute(self.node, "SET k1 hello world"), "OK")
+        self.assertEqual(execute(self.node, "GET k1"), "VALUE hello world")
+        self.assertEqual(execute(self.node, "GET missing"), "NOT_FOUND")
         self.assertEqual(execute(self.node, "STATS"), "STATS 1")
 
-    def test_hatalar(self):
-        self.assertEqual(execute(self.node, "SET  bos_key"), ERR_KEY)
+    def test_errors(self):
+        self.assertEqual(execute(self.node, "SET  empty_key"), ERR_KEY)
         self.assertEqual(execute(self.node, "HELLO"), ERR_UNKNOWN)
         self.assertEqual(execute(self.node, "STATS"), "STATS 0")     # nothing was written
 
-    def test_dolu_depo(self):
+    def test_full_store(self):
         for i in range(MAX_KEYS):
             self.assertEqual(execute(self.node, f"SET k{i} v"), "OK")
-        self.assertEqual(execute(self.node, "SET yeni v"), ERR_FULL)
+        self.assertEqual(execute(self.node, "SET new v"), ERR_FULL)
         self.assertEqual(execute(self.node, "SET k0 guncel"), "OK")  # update is still allowed
 
 
@@ -106,22 +106,22 @@ class TestExecutePrimary(unittest.TestCase):
         self.rep = FakeReplicator()
         self.node = Node(Store(), role=ROLE_PRIMARY, replicator=self.rep)
 
-    def test_basarili_set_kopyalanir(self):
-        self.assertEqual(execute(self.node, "SET k1 merhaba dünya"), "OK")
+    def test_successful_set_is_copied(self):
+        self.assertEqual(execute(self.node, "SET k1 hello world"), "OK")
         self.assertEqual(execute(self.node, "SET k2 x"), "OK")
-        self.assertEqual(execute(self.node, "SET k1 yeni"), "OK")
+        self.assertEqual(execute(self.node, "SET k1 new"), "OK")
         # one REPL per successful SET, with the seq the store assigned
-        self.assertEqual(self.rep.calls, [(1, "k1", "merhaba dünya"), (2, "k2", "x"), (3, "k1", "yeni")])
+        self.assertEqual(self.rep.calls, [(1, "k1", "hello world"), (2, "k2", "x"), (3, "k1", "new")])
 
-    def test_basarisiz_set_kopyalanmaz(self):
-        self.assertEqual(execute(self.node, "SET  bos_key"), ERR_KEY)
+    def test_failed_set_is_not_copied(self):
+        self.assertEqual(execute(self.node, "SET  empty_key"), ERR_KEY)
         for i in range(MAX_KEYS):
             execute(self.node, f"SET k{i} v")
         self.rep.calls.clear()
-        self.assertEqual(execute(self.node, "SET yeni v"), ERR_FULL)
+        self.assertEqual(execute(self.node, "SET new v"), ERR_FULL)
         self.assertEqual(self.rep.calls, [])                         # nothing written, nothing replicated
 
-    def test_okuma_kopyalanmaz(self):
+    def test_read_is_not_copied(self):
         execute(self.node, "SET k1 v")
         self.rep.calls.clear()
         execute(self.node, "GET k1")
@@ -133,43 +133,43 @@ class TestExecuteBackup(unittest.TestCase):
     def setUp(self):
         self.node = Node(Store(), role=ROLE_BACKUP, primary=(HOST, 5000))
 
-    def test_client_set_reddedilir(self):
+    def test_client_set_is_rejected(self):
         self.assertEqual(execute(self.node, "SET k1 v"), "ERR NOT_PRIMARY 5000")
         self.assertEqual(execute(self.node, "STATS"), "STATS 0")     # nothing was written
 
-    def test_repl_uygulanir(self):
-        self.assertEqual(execute(self.node, "REPL 7 k1 merhaba dünya"), "OK")
-        self.assertEqual(execute(self.node, "GET k1"), "VALUE merhaba dünya")   # reads work on a backup
-        self.assertEqual(self.node.store.snapshot(), [(7, "k1", "merhaba dünya")])
+    def test_repl_is_applied(self):
+        self.assertEqual(execute(self.node, "REPL 7 k1 hello world"), "OK")
+        self.assertEqual(execute(self.node, "GET k1"), "VALUE hello world")   # reads work on a backup
+        self.assertEqual(self.node.store.snapshot(), [(7, "k1", "hello world")])
 
-    def test_eski_repl_ok_ama_yazilmaz(self):
-        execute(self.node, "REPL 8 k1 sekiz")
-        self.assertEqual(execute(self.node, "REPL 7 k1 yedi"), "OK")  # old seq: ignored, still OK
-        self.assertEqual(execute(self.node, "GET k1"), "VALUE sekiz")
+    def test_old_repl_ok_but_not_written(self):
+        execute(self.node, "REPL 8 k1 eight")
+        self.assertEqual(execute(self.node, "REPL 7 k1 seven"), "OK")  # old seq: ignored, still OK
+        self.assertEqual(execute(self.node, "GET k1"), "VALUE eight")
 
-    def test_dolu_backup_err_full(self):
+    def test_full_backup_err_full(self):
         for i in range(MAX_KEYS):
             execute(self.node, f"REPL {i + 1} k{i} v")
-        self.assertEqual(execute(self.node, "REPL 999 yeni v"), ERR_FULL)
+        self.assertEqual(execute(self.node, "REPL 999 new v"), ERR_FULL)
 
-    def test_bozuk_repl(self):
+    def test_broken_repl(self):
         self.assertEqual(execute(self.node, "REPL abc k1 v"), ERR_UNKNOWN)   # checked by parse_line
         self.assertEqual(execute(self.node, "REPL 7"), ERR_KEY)
 
-    def test_sync_backupta_reddedilir(self):
+    def test_sync_rejected_on_backup(self):
         self.assertEqual(execute(self.node, "SYNC 5001"), ERR_UNKNOWN)
 
 
-class TestYanlisRol(unittest.TestCase):
+class TestWrongRole(unittest.TestCase):
     """REPL is only for backups, SYNC only for the primary."""
 
-    def test_rolsuz_sunucu(self):
+    def test_server_without_role(self):
         node = Node(Store())
         self.assertEqual(execute(node, "REPL 1 k1 v"), ERR_UNKNOWN)
         self.assertEqual(execute(node, "SYNC 5001"), ERR_UNKNOWN)
         self.assertEqual(execute(node, "STATS"), "STATS 0")
 
-    def test_primary_repl_kabul_etmez(self):
+    def test_primary_does_not_accept_repl(self):
         node = Node(Store(), role=ROLE_PRIMARY, replicator=FakeReplicator())
         self.assertEqual(execute(node, "REPL 1 k1 v"), ERR_UNKNOWN)
         self.assertEqual(execute(node, "STATS"), "STATS 0")
@@ -178,10 +178,10 @@ class TestYanlisRol(unittest.TestCase):
 class TestSyncPrimary(unittest.TestCase):
     """handle_client sends SYNC to serve_sync on a primary (multi-line answer)."""
 
-    def test_sync_tum_depoyu_gonderir_ve_mark_alive_cagirir(self):
+    def test_sync_sends_whole_store_and_calls_mark_alive(self):
         rep = FakeReplicator(peers=[(HOST, 5001)])
         node = Node(Store(), role=ROLE_PRIMARY, replicator=rep)
-        execute(node, "SET k1 merhaba dünya")
+        execute(node, "SET k1 hello world")
         execute(node, "SET k2 x")
 
         server_side, client_side = socket.socketpair()
@@ -197,7 +197,7 @@ class TestSyncPrimary(unittest.TestCase):
             lines.append(line)
             if line == RESP_END:
                 break
-        self.assertEqual([parse_entry(l) for l in lines[:-1]], [(1, "k1", "merhaba dünya"), (2, "k2", "x")])
+        self.assertEqual([parse_entry(l) for l in lines[:-1]], [(1, "k1", "hello world"), (2, "k2", "x")])
         self.assertEqual(rep.alive_calls, [(HOST, 5001)])        # host from the connection, port from SYNC
         self.assertEqual(reader.readline().rstrip("\n"), "STATS 2")   # the connection stays usable
 
@@ -226,30 +226,30 @@ class TestShardingExecute(unittest.TestCase):
     def setUp(self):
         self.node = sharded_node(5000)
 
-    def test_kendi_keyini_kabul_eder(self):
+    def test_accepts_its_own_key(self):
         key = key_owned_by(self.node, 5000)
-        self.assertEqual(execute(self.node, f"SET {key} merhaba dünya"), "OK")
-        self.assertEqual(execute(self.node, f"GET {key}"), "VALUE merhaba dünya")
+        self.assertEqual(execute(self.node, f"SET {key} hello world"), "OK")
+        self.assertEqual(execute(self.node, f"GET {key}"), "VALUE hello world")
         self.assertEqual(execute(self.node, "STATS"), "STATS 1")
 
-    def test_baskasinin_keyi_wrong_node(self):
+    def test_other_servers_key_wrong_node(self):
         for owner in (5001, 5002):
             key = key_owned_by(self.node, owner)
             self.assertEqual(execute(self.node, f"SET {key} v"), f"ERR WRONG_NODE {owner}")
             self.assertEqual(execute(self.node, f"GET {key}"), f"ERR WRONG_NODE {owner}")
         self.assertEqual(execute(self.node, "STATS"), "STATS 0")   # nothing was written
 
-    def test_stats_kontrol_edilmez(self):
+    def test_stats_is_not_checked(self):
         # STATS has no key: every server answers with its own count
         for port in (5000, 5001, 5002):
             self.assertEqual(execute(sharded_node(port), "STATS"), "STATS 0")
 
-    def test_bicim_hatasi_sahiplikten_once(self):
+    def test_format_error_before_ownership(self):
         key = key_owned_by(self.node, 5001)
         self.assertEqual(execute(self.node, f"SET {key}"), "ERR VALUE")          # missing value
         self.assertEqual(execute(self.node, "SET " + "x" * 17 + " v"), "ERR KEY")
 
-    def test_her_key_tam_olarak_bir_sunucuda_kabul_edilir(self):
+    def test_every_key_accepted_on_exactly_one_server(self):
         nodes = {p: sharded_node(p) for p in (5000, 5001, 5002)}
         for i in range(300):
             accepted = [p for p, n in nodes.items() if execute(n, f"SET k{i} v") == "OK"]
@@ -260,14 +260,14 @@ class TestShardingExecute(unittest.TestCase):
                     self.assertEqual(execute(n, f"GET k{i}"), f"ERR WRONG_NODE {accepted[0]}")
         self.assertEqual(sum(n.store.count() for n in nodes.values()), 300)
 
-    def test_kumede_olmayan_sunucu_kontrol_yapmaz(self):
+    def test_server_outside_cluster_does_no_check(self):
         node = Node(Store())                         # Level 1: no placement
         for i in range(50):
             self.assertEqual(execute(node, f"SET k{i} v"), "OK")
 
 
 class TestClusterSettings(unittest.TestCase):
-    def test_dosyadaki_ayarlar(self):
+    def test_settings_from_the_file(self):
         placement, self_id, ports, mode, vnodes = cluster_settings(CONFIG3, HOST, 5001)
         self.assertEqual(self_id, "127.0.0.1:5001")
         self.assertEqual(ports, {"127.0.0.1:5000": 5000, "127.0.0.1:5001": 5001, "127.0.0.1:5002": 5002})
@@ -275,7 +275,7 @@ class TestClusterSettings(unittest.TestCase):
         ring = HashRing(list(ports))
         self.assertTrue(all(placement(f"k{i}") == ring.node_for(f"k{i}") for i in range(200)))
 
-    def test_placement_ve_vnodes_dosyayi_gecersiz_kilar(self):
+    def test_placement_and_vnodes_override_the_file(self):
         placement, _, ports, mode, _ = cluster_settings(CONFIG3, HOST, 5000, placement="modn")
         self.assertEqual(mode, "modn")
         self.assertTrue(all(placement(f"k{i}") == modn_node_for(f"k{i}", list(ports)) for i in range(200)))
@@ -285,12 +285,12 @@ class TestClusterSettings(unittest.TestCase):
         ring = HashRing(list(ports), vnodes=1)
         self.assertTrue(all(placement(f"k{i}") == ring.node_for(f"k{i}") for i in range(200)))
 
-    def test_kendi_adresi_listede_yok(self):
+    def test_own_address_not_in_list(self):
         with self.assertRaises(ValueError) as cm:
             cluster_settings(CONFIG3, HOST, 5009)
         self.assertIn("127.0.0.1:5009", str(cm.exception))
 
-    def test_localhost_ayri_bir_dugumdur(self):
+    def test_localhost_is_a_separate_node(self):
         # The node id is "host:port" as written; localhost is NOT the same text as 127.0.0.1
         with self.assertRaises(ValueError):
             cluster_settings(CONFIG3, "localhost", 5000)
@@ -306,26 +306,26 @@ class TestLoadShardConfig(unittest.TestCase):
         self.addCleanup(os.remove, path)
         return path
 
-    def test_varsayilanlar(self):
+    def test_defaults(self):
         cfg = load_shard_config(self.write({"servers": SERVERS3}))
         self.assertEqual(cfg["placement"], "ring")
         self.assertEqual(cfg["vnodes"], 50)
         self.assertEqual(cfg["servers"], SERVERS3)
 
-    def test_hatali_dosyalar(self):
+    def test_broken_files(self):
         level2 = {"servers": [{"host": HOST, "port": 5000, "role": "primary"}]}
         for data in [level2, {"servers": []}, {"placement": "x", "servers": SERVERS3},
-                     {"vnodes": 0, "servers": SERVERS3}, "{bozuk json"]:
+                     {"vnodes": 0, "servers": SERVERS3}, "{broken json"]:
             with self.subTest(data=data):
                 with self.assertRaises(ConfigError):
                     load_shard_config(self.write(data))
 
-    def test_dosya_yok(self):
+    def test_file_missing(self):
         with self.assertRaises(ConfigError):
-            load_shard_config(os.path.join(tempfile.gettempdir(), "yok_boyle_bir_dosya.json"))
+            load_shard_config(os.path.join(tempfile.gettempdir(), "no_such_file.json"))
 
 
-class TestClusterKomutSatiri(unittest.TestCase):
+class TestClusterCommandLine(unittest.TestCase):
     """The server must refuse to start with an invalid Level 3 command line (exit code 2)."""
 
     def write_config(self, data=CONFIG3):
@@ -340,23 +340,23 @@ class TestClusterKomutSatiri(unittest.TestCase):
         return subprocess.run([sys.executable, "-m", "server.server", *args],
                               capture_output=True, text=True, timeout=30)
 
-    def test_cluster_ile_role_birlikte_hata(self):
+    def test_cluster_with_role_is_an_error(self):
         r = self.run_server("--port", "5000", "--cluster", self.write_config(), "--role", "primary")
         self.assertEqual(r.returncode, 2)
         self.assertIn("--role", r.stderr)
 
-    def test_kendi_adresi_listede_yoksa_acilmaz(self):
+    def test_does_not_start_without_own_address_in_list(self):
         r = self.run_server("--port", "5009", "--cluster", self.write_config())
         self.assertEqual(r.returncode, 2)
         self.assertIn("127.0.0.1:5009", r.stderr)
 
-    def test_level2_dosyasi_reddedilir(self):
+    def test_level2_file_is_rejected(self):
         level2 = {"servers": [{"host": HOST, "port": 5000, "role": "primary"}]}
         r = self.run_server("--port", "5000", "--cluster", self.write_config(level2))
         self.assertEqual(r.returncode, 2)
         self.assertIn("role", r.stderr)
 
-    def test_cluster_olmadan_placement_hata(self):
+    def test_placement_without_cluster_is_an_error(self):
         r = self.run_server("--port", "5000", "--placement", "modn")
         self.assertEqual(r.returncode, 2)
         r = self.run_server("--port", "5000", "--cluster", self.write_config(), "--vnodes", "0")
@@ -394,7 +394,7 @@ def key_with_owners(owners_fn, first, second, prefix="k"):
 
 
 class TestReplicaSettings(unittest.TestCase):
-    def test_ayarlar(self):
+    def test_settings(self):
         rs = replica_settings(CONFIG3, HOST, 5001, 2)
         self.assertEqual(rs["self_id"], "127.0.0.1:5001")
         self.assertEqual(rs["node_index"], 1)                     # position in the server list
@@ -403,7 +403,7 @@ class TestReplicaSettings(unittest.TestCase):
         for i in range(300):
             self.assertEqual(rs["owners"](f"k{i}"), ring.nodes_for(f"k{i}", 2))
 
-    def test_hatalar(self):
+    def test_errors(self):
         for replicas in (1, 4):                                   # 1 is Level 3; 4 > 3 servers
             with self.assertRaises(ValueError):
                 replica_settings(CONFIG3, HOST, 5000, replicas)
@@ -420,7 +420,7 @@ class TestReplicatedExecute(unittest.TestCase):
         self.nodes = {p: replicated_node(p) for p in (5000, 5001, 5002)}
         self.owners = self.nodes[5000].owners
 
-    def test_iki_sahip_kabul_ucuncusu_wrong_node(self):
+    def test_two_owners_accept_third_wrong_node(self):
         for i in range(200):
             key = f"k{i}"
             owner_ports = [int(n.split(":")[1]) for n in self.owners(key)]
@@ -433,36 +433,36 @@ class TestReplicatedExecute(unittest.TestCase):
             self.assertEqual(execute(self.nodes[third], f"GET {key}"), f"ERR WRONG_NODE {owner_ports[0]}")
             self.assertIsNone(self.nodes[third].store.get(key))
 
-    def test_set_diger_sahibe_repl_gonderir(self):
+    def test_set_sends_repl_to_other_owner(self):
         key = key_with_owners(self.owners, 5000, 5002)
         node = self.nodes[5002]                                   # the backup accepts the write
-        self.assertEqual(execute(node, f"SET {key} merhaba dünya"), "OK")
+        self.assertEqual(execute(node, f"SET {key} hello world"), "OK")
         [(seq, k, v, targets)] = node.replicator.calls
-        self.assertEqual((k, v, targets), (key, "merhaba dünya", [(HOST, 5000)]))   # only the other owner
+        self.assertEqual((k, v, targets), (key, "hello world", [(HOST, 5000)]))   # only the other owner
         self.assertEqual(seq % 16, 2)                             # numbered with this server's index
 
-    def test_repl_yalnizca_sahiplerde_kabul(self):
+    def test_repl_accepted_only_on_owners(self):
         key = key_with_owners(self.owners, 5000, 5001)
-        self.assertEqual(execute(self.nodes[5001], f"REPL 33 {key} kopya"), "OK")
-        self.assertEqual(self.nodes[5001].store.get(key), "kopya")
-        self.assertEqual(execute(self.nodes[5002], f"REPL 33 {key} kopya"), "ERR WRONG_NODE 5000")
+        self.assertEqual(execute(self.nodes[5001], f"REPL 33 {key} copy"), "OK")
+        self.assertEqual(self.nodes[5001].store.get(key), "copy")
+        self.assertEqual(execute(self.nodes[5002], f"REPL 33 {key} copy"), "ERR WRONG_NODE 5000")
         self.assertEqual(self.nodes[5002].store.count(), 0)
         self.assertEqual(self.nodes[5001].replicator.calls, [])   # a REPL is never forwarded
 
-    def test_repl_lamport_saatini_ilerletir(self):
+    def test_repl_advances_lamport_clock(self):
         key = key_with_owners(self.owners, 5000, 5001)
-        execute(self.nodes[5001], f"REPL 1600 {key} kopya")       # seen: clock 100
-        execute(self.nodes[5001], f"SET {key} yeni")
+        execute(self.nodes[5001], f"REPL 1600 {key} copy")       # seen: clock 100
+        execute(self.nodes[5001], f"SET {key} new")
         seq = self.nodes[5001].replicator.calls[-1][0]
         self.assertGreater(seq, 1600)
 
-    def test_bicim_hatasi_once(self):
+    def test_format_error_first(self):
         node = self.nodes[5000]
         self.assertEqual(execute(node, "SET " + "x" * 17 + " v"), "ERR KEY")
         self.assertEqual(execute(node, "REPL abc k1 v"), ERR_UNKNOWN)
         self.assertEqual(node.replicator.calls, [])
 
-    def test_stats_kopyalar_dahil(self):
+    def test_stats_includes_copies(self):
         for i in range(30):
             key = f"k{i}"
             port = int(self.owners(key)[0].split(":")[1])
@@ -474,8 +474,8 @@ class TestReplicatedExecute(unittest.TestCase):
         self.assertEqual(total, 2 * 30)
 
 
-class TestSyncingDurumu(unittest.TestCase):
-    """Level 4: toparlanma sürerken (ready = False) SET/GET -> ERR SYNCING, REPL/STATS normal."""
+class TestSyncingState(unittest.TestCase):
+    """Level 4: while recovering (ready = False) SET/GET -> ERR SYNCING, REPL/STATS as normal."""
 
     def setUp(self):
         self.node = replicated_node(5000)
@@ -485,44 +485,44 @@ class TestSyncingDurumu(unittest.TestCase):
     def test_set_get_syncing(self):
         self.assertEqual(execute(self.node, f"SET {self.key} v"), "ERR SYNCING")
         self.assertEqual(execute(self.node, f"GET {self.key}"), "ERR SYNCING")
-        self.assertIsNone(self.node.store.get(self.key))              # yazılmadı
-        self.assertEqual(self.node.replicator.calls, [])              # kopya da gönderilmedi
+        self.assertIsNone(self.node.store.get(self.key))              # not written
+        self.assertEqual(self.node.replicator.calls, [])              # no copy sent either
 
-    def test_repl_ve_stats_islenir(self):
-        # Diğer sunucular bizi "alive" yapınca hemen REPL gönderir; kaybolmamalı
-        self.assertEqual(execute(self.node, f"REPL 33 {self.key} kopya"), "OK")
-        self.assertEqual(self.node.store.get(self.key), "kopya")
+    def test_repl_and_stats_are_handled(self):
+        # The other servers send REPL as soon as they mark us "alive"; it must not get lost
+        self.assertEqual(execute(self.node, f"REPL 33 {self.key} copy"), "OK")
+        self.assertEqual(self.node.store.get(self.key), "copy")
         self.assertEqual(execute(self.node, "STATS"), "STATS 1")
 
-    def test_sahibi_olmadigi_key_once_wrong_node(self):
-        # Sahiplik kontrolü önce: client yanlış sunucuya geldiyse doğru yere yönlensin
+    def test_unowned_key_wrong_node_first(self):
+        # The ownership check comes first: if the client came to the wrong server, redirect it to the right one
         other = key_with_owners(self.node.owners, 5001, 5002)
         self.assertEqual(execute(self.node, f"GET {other}"), "ERR WRONG_NODE 5001")
 
-    def test_hazir_olunca_normal(self):
+    def test_normal_when_ready(self):
         self.node.ready = True
         self.assertEqual(execute(self.node, f"SET {self.key} v"), "OK")
         self.assertEqual(execute(self.node, f"GET {self.key}"), "VALUE v")
 
 
-class TestReplicatedSetSonuclari(unittest.TestCase):
+class TestReplicatedSetResults(unittest.TestCase):
     """What the server answers depending on the other owner's result (section 3.6)."""
 
     def setUp(self):
         self.key = key_with_owners(replicated_node(5000).owners, 5000, 5001)
 
-    def test_full_ve_yeni_key_geri_alinir(self):
+    def test_full_and_new_key_is_rolled_back(self):
         node = replicated_node(5000, result="full")
         self.assertEqual(execute(node, f"SET {self.key} v"), ERR_FULL)
         self.assertIsNone(node.store.get(self.key))               # rolled back: not on one copy only
         self.assertEqual(node.store.count(), 0)
 
-    def test_full_ama_guncelleme_silinmez(self):
+    def test_full_but_update_is_not_deleted(self):
         node = replicated_node(5000, result="ok")
-        execute(node, f"SET {self.key} eski")                    # the key exists on both owners
+        execute(node, f"SET {self.key} old")                    # the key exists on both owners
         node.replicator.result = "full"
-        self.assertEqual(execute(node, f"SET {self.key} yeni"), "OK")
-        self.assertEqual(node.store.get(self.key), "yeni")        # an update is never rolled back
+        self.assertEqual(execute(node, f"SET {self.key} new"), "OK")
+        self.assertEqual(node.store.get(self.key), "new")        # an update is never rolled back
 
     def test_down_ve_skipped_ok(self):
         for result in ("down", "skipped"):
@@ -530,15 +530,15 @@ class TestReplicatedSetSonuclari(unittest.TestCase):
             self.assertEqual(execute(node, f"SET {self.key} v"), "OK", result)   # one copy for now
             self.assertEqual(node.store.get(self.key), "v")
 
-    def test_kendi_deposu_doluysa_repl_yok(self):
+    def test_no_repl_if_own_store_full(self):
         node = replicated_node(5000)
         for i in range(MAX_KEYS):
-            node.store.set(f"dolu{i}", "v")
+            node.store.set(f"full{i}", "v")
         self.assertEqual(execute(node, f"SET {self.key} v"), ERR_FULL)
         self.assertEqual(node.replicator.calls, [])               # nothing written, nothing copied
 
 
-class TestReplicasKomutSatiri(unittest.TestCase):
+class TestReplicasCommandLine(unittest.TestCase):
     def write_config(self, data=CONFIG3):
         fd, path = tempfile.mkstemp(suffix=".json")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -550,7 +550,7 @@ class TestReplicasKomutSatiri(unittest.TestCase):
         return subprocess.run([sys.executable, "-m", "server.server", *args],
                               capture_output=True, text=True, timeout=30)
 
-    def test_gecersiz_replicas(self):
+    def test_invalid_replicas(self):
         cfg = self.write_config()
         for value in ("0", "4"):
             r = self.run_server("--port", "5000", "--cluster", cfg, "--replicas", value)
@@ -582,7 +582,7 @@ class FakeDetector:
 
 
 class FakeElection:
-    """Stands in for Election (Öğrenci2): records handle() calls, leadership set by the test."""
+    """Stands in for Election: records handle() calls, leadership set by the test."""
 
     def __init__(self, my_port, peers, on_leader_change):
         self.on_leader_change = on_leader_change
@@ -609,7 +609,7 @@ class FakeElection:
 
 
 class FakeViews:
-    """Stands in for ViewManager (Öğrenci3): records propose() and handle_view()."""
+    """Stands in for ViewManager: records propose() and handle_view()."""
 
     def __init__(self, node, my_port, all_ports, mode, vnodes, replicator):
         self.args = (my_port, all_ports, mode, vnodes)
@@ -639,7 +639,7 @@ PEERS3 = [(HOST, 5001), (HOST, 5002)]
 def healing_node(port=5000, fakes=True):
     """A Level 5 node (replicas 2, 3 servers).
 
-    fakes=False uses the real Election (Öğrenci2; not started, so no thread and no network)
+    fakes=False uses the real Election (not started, so no thread and no network)
     and PendingViews until repair.py exists.
     """
     node = replicated_node(port)
@@ -653,8 +653,8 @@ def healing_node(port=5000, fakes=True):
     return node, healer
 
 
-class TestL5Kanca(unittest.TestCase):
-    def test_ohne_self_healing_unveraendert(self):
+class TestL5Hook(unittest.TestCase):
+    def test_without_self_healing_unchanged(self):
         node = replicated_node(5000)
         for line in ("PING 5001", "VOTE 1 5001", "LEAD 1 5001", "VIEW 1000 5000,5001", "LEADER"):
             self.assertEqual(execute(node, line), ERR_UNKNOWN, line)   # exactly Level 4
@@ -667,7 +667,7 @@ class TestL5Kanca(unittest.TestCase):
         for bad in ("PING", "PING abc", "PING 0", "PING 70000", "PING 5001 x"):
             self.assertEqual(execute(node, bad), ERR_UNKNOWN, bad)
 
-    def test_weiterleitung_an_module(self):
+    def test_forwarding_to_modules(self):
         node, healer = healing_node()
         self.assertEqual(execute(node, "VOTE 3 5001"), "ELECTION VOTE")
         self.assertEqual(execute(node, "LEAD 3 5001"), "ELECTION LEAD")
@@ -676,7 +676,7 @@ class TestL5Kanca(unittest.TestCase):
         self.assertEqual([r.cmd for r in healer.election.requests], ["VOTE", "LEAD", "LEADER"])
         self.assertEqual([r.cmd for r in healer.views.requests], ["VIEW"])
 
-    def test_kanca_vor_besitz_und_syncing(self):
+    def test_hook_before_ownership_and_syncing(self):
         node, healer = healing_node()
         healer.views.override = lambda key: [f"{HOST}:5001", f"{HOST}:5002"]   # we own nothing
         node.ready = False
@@ -684,7 +684,7 @@ class TestL5Kanca(unittest.TestCase):
         self.assertEqual(execute(node, "PING 5001"), "PONG")                    # no key, no ownership
         self.assertEqual(execute(node, "LEADER"), "ELECTION LEADER")            # also while SYNCING
 
-    def test_besitz_folgt_der_view(self):
+    def test_ownership_follows_the_view(self):
         node, healer = healing_node()
         key = key_with_owners(healer.views.level4_owners, 5001, 5002)
         self.assertEqual(execute(node, f"GET {key}"), "ERR WRONG_NODE 5001")
@@ -692,7 +692,7 @@ class TestL5Kanca(unittest.TestCase):
         self.assertEqual(execute(node, f"GET {key}"), "NOT_FOUND")             # now we own it
         self.assertIs(node.owners.__self__, healer.views)                       # SYNC filter too
 
-    def test_echte_wahl_und_platzhalter_views(self):
+    def test_real_election_and_placeholder_views(self):
         node, healer = healing_node(fakes=False)
         self.assertEqual(type(healer.election).__name__, "Election")
         level4 = replicated_node(5000)
@@ -713,27 +713,27 @@ class TestL5Kanca(unittest.TestCase):
         self.assertEqual(healer.views.args, (5001, [5000, 5001, 5002], "ring", 50))
 
 
-class TestL5Verdrahtung(unittest.TestCase):
+class TestL5Wiring(unittest.TestCase):
     def setUp(self):
         self.node, self.healer = healing_node()
         self.healer.start()
         self.addCleanup(self.healer.stop)
         self.det, self.el, self.views = self.healer.detector, self.healer.election, self.healer.views
 
-    def test_ausfall_als_leader_schlaegt_view_vor(self):
+    def test_failure_as_leader_proposes_view(self):
         self.el.leading, self.el.current_term = True, 4
         self.det.up = {(HOST, 5002)}
         self.det.on_change((HOST, 5001), False)
         self.healer.wait_idle()
         self.assertEqual(self.views.proposals, [([5000, 5002], 4)])   # alive peers + ourselves
 
-    def test_ausfall_als_follower_nichts(self):
+    def test_failure_as_follower_does_nothing(self):
         self.det.up = {(HOST, 5002)}
         self.det.on_change((HOST, 5001), False)
         self.healer.wait_idle()
         self.assertEqual(self.views.proposals, [])
 
-    def test_neuer_leader(self):
+    def test_new_leader(self):
         self.det.up = {(HOST, 5001)}
         self.el.on_leader_change(5001, 2)          # someone else: nothing to do
         self.el.on_leader_change(None, 3)          # election running: nothing to do
@@ -741,7 +741,7 @@ class TestL5Verdrahtung(unittest.TestCase):
         self.healer.wait_idle()
         self.assertEqual(self.views.proposals, [([5000, 5001], 3)])
 
-    def test_reihenfolge_bleibt_und_fehler_stoppt_nicht(self):
+    def test_order_kept_and_error_does_not_stop(self):
         self.el.leading, self.el.current_term = True, 1
         self.views.fail_next = True
         with self.assertLogs("server", level="ERROR"):
@@ -760,14 +760,14 @@ class TestL5Verdrahtung(unittest.TestCase):
         self.assertFalse(self.healer._worker.is_alive())
 
 
-class TestL5UeberDasNetz(unittest.TestCase):
+class TestL5OverTheNetwork(unittest.TestCase):
     """A real server process with "self_healing": true answers PING; once killed it is reported down.
 
     A real process is needed: stopping serve() in-process closes only the listening socket,
     the open PING connection would keep being answered. A crash closes everything.
     """
 
-    def test_detector_gegen_echten_serverprozess(self):
+    def test_detector_against_real_server_process(self):
         ports = [free_port() for _ in range(3)]
         config = {"placement": "ring", "vnodes": 50, "replicas": 2, "self_healing": True,
                   "servers": [{"host": HOST, "port": p} for p in ports]}
@@ -804,12 +804,12 @@ class TestL5UeberDasNetz(unittest.TestCase):
         self.assertEqual(changes[:1], [False])
 
 
-class TestSelfHealingKomutSatiri(unittest.TestCase):
+class TestSelfHealingCommandLine(unittest.TestCase):
     def run_server(self, *args):
         return subprocess.run([sys.executable, "-m", "server.server", *args],
                               capture_output=True, text=True, timeout=30)
 
-    def test_ungueltige_kombinationen(self):
+    def test_invalid_combinations(self):
         fd, path = tempfile.mkstemp(suffix=".json")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(CONFIG3, f)
@@ -831,16 +831,16 @@ class TestServe(unittest.TestCase):
                              kwargs={"on_ready": on_ready, "stop_event": stop}, daemon=True)
         t.start()
 
-        def durdur():
+        def shutdown():
             stop.set()
             t.join(timeout=3)            # the accept loop notices stop_event within about 1 s
 
-        self.addCleanup(durdur)
+        self.addCleanup(shutdown)
         return port
 
-    def baglan(self, port):
+    def connect_with_retry(self, port):
         """Connect to the server, retrying briefly until it listens."""
-        son_hata = None
+        last_error = None
         for _ in range(50):
             c = KVClient(HOST, port, timeout=2.0)
             try:
@@ -848,47 +848,47 @@ class TestServe(unittest.TestCase):
                 self.addCleanup(c.close)
                 return c
             except Exception as e:       # not listening yet
-                son_hata = e
+                last_error = e
                 threading.Event().wait(0.05)
-        self.fail(f"server did not start: {son_hata}")
+        self.fail(f"server did not start: {last_error}")
 
-    def test_ag_uzerinden_set_get(self):
+    def test_set_get_over_the_network(self):
         port = self.start()
-        c = self.baglan(port)
+        c = self.connect_with_retry(port)
         self.assertEqual(c.send_command("SET a 1"), "OK")
         self.assertEqual(c.send_command("GET a"), "VALUE 1")
 
-    def test_on_ready_sirasinda_baglanti_kabul_edilir(self):
+    def test_connections_accepted_during_on_ready(self):
         # The start-up SYNC of a backup runs in on_ready. While it runs, the server must
         # already answer other connections (the primary sends REPL right after mark_alive).
-        sonuc = {}
-        bitti = threading.Event()
-        port_kutusu = {}
+        result = {}
+        done = threading.Event()
+        port_box = {}
 
         def on_ready():
             # Talk to OUR OWN server from inside on_ready, like the primary would
-            with KVClient(HOST, port_kutusu["port"], timeout=2.0) as c:
-                sonuc["cevap"] = c.send_command("STATS")
-            bitti.set()
+            with KVClient(HOST, port_box["port"], timeout=2.0) as c:
+                result["answer"] = c.send_command("STATS")
+            done.set()
 
         port = free_port()
-        port_kutusu["port"] = port
+        port_box["port"] = port
         stop = threading.Event()
         t = threading.Thread(target=serve, args=(HOST, port, Node(Store())),
                              kwargs={"on_ready": on_ready, "stop_event": stop}, daemon=True)
         t.start()
         self.addCleanup(lambda: (stop.set(), t.join(timeout=3)))
 
-        self.assertTrue(bitti.wait(timeout=5), "on_ready did not finish: server was not accepting")
-        self.assertEqual(sonuc["cevap"], "STATS 0")
+        self.assertTrue(done.wait(timeout=5), "on_ready did not finish: server was not accepting")
+        self.assertEqual(result["answer"], "STATS 0")
 
-    def test_stop_event_donguyu_bitirir(self):
+    def test_stop_event_ends_the_loop(self):
         port = free_port()
         stop = threading.Event()
         t = threading.Thread(target=serve, args=(HOST, port, Node(Store())),
                              kwargs={"stop_event": stop}, daemon=True)
         t.start()
-        self.baglan(port)                # the server is up
+        self.connect_with_retry(port)                # the server is up
         stop.set()
         t.join(timeout=3)                # the accept loop wakes up at least once per second
         self.assertFalse(t.is_alive())

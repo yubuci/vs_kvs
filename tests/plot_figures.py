@@ -1,19 +1,20 @@
 """
-Rapor grafikleri (Almanca etiketler): Level 2 gecikme, Level 3 yer değiştirme, dağılım,
-ilk ERR FULL (Level 3 ve 4), Level 4 erişilebilirlik, Level 5 kendini onarma (zaman çizelgesi).
+Figures for the report (German labels): Level 2 latency, Level 3 moved keys, distribution,
+first ERR FULL (Level 3 and 4), Level 4 availability, Level 5 self-healing (timeline).
 
-Sistemin kendisi dış kütüphane kullanmaz; bu betik YALNIZCA rapor için matplotlib ister:
+The system itself uses no external libraries; ONLY this script needs matplotlib, for the report:
     pip install matplotlib
 
-Level 3 ve 4 verileri burada yeniden hesaplanır (yerleştirme deterministik; Windows ve Linux'ta
-birebir aynı sonuç, bkz. notlar.md 2026-11-25; gerçek sunucularla ölçüm tahminle her seferinde
-aynı çıktı: measure_first_full --replicas 1 2, measure_availability). Level 2 gecikme verileri makineye bağlı
-olduğu için Windows ölçümünden sabit değer olarak alınır (notlar.md, 2026-11-20).
+The Level 3 and 4 data is recomputed here (the placement is deterministic; exactly the same
+results on Windows and Linux, see notlar.md 2026-11-25; the measurement on real servers matched
+the prediction every time: measure_first_full --replicas 1 2, measure_availability). The Level 2
+latency data depends on the machine, so it is taken as fixed values from the Windows measurement
+(notlar.md, 2026-11-20).
 
-Çalıştırma (depo kökünden):
-    python -m tests.plot_figures                 # docs/figures/ altına PNG + PDF
-    python -m tests.plot_figures --out baska_klasor
-    python -m tests.plot_figures --repair-csv docs/messung_selbstheilung.csv   # Level 5 verisi
+Run (from the repository root):
+    python -m tests.plot_figures                 # PNG + PDF into docs/figures/
+    python -m tests.plot_figures --out other_folder
+    python -m tests.plot_figures --repair-csv docs/messung_selbstheilung.csv   # Level 5 data
 """
 
 import argparse
@@ -22,7 +23,7 @@ import statistics
 
 import matplotlib
 
-matplotlib.use("Agg")                     # pencere açmadan dosyaya çiz
+matplotlib.use("Agg")                     # draw to a file without opening a window
 import matplotlib.pyplot as plt          # noqa: E402
 from matplotlib.ticker import FuncFormatter  # noqa: E402
 
@@ -31,12 +32,12 @@ from tests.measure_first_full import key_stream, nodes_for, predict_owners  # no
 from tests.measure_rebalance import distribution, make_keys, make_nodes, movement  # noqa: E402
 from common.ring import make_owners   # noqa: E402
 
-# --- Görünüm (dataviz referans paleti, açık mod; slot 1-2 doğrulandı) -------------------------
-SERIES_1 = "#2a78d6"     # mavi
-SERIES_2 = "#eb6834"     # turuncu
-INK = "#0b0b0b"          # birincil metin
-INK_2 = "#52514e"        # ikincil metin, eksenler
-GRID = "#e4e3df"         # silik ızgara
+# --- Look (dataviz reference palette, light mode; slots 1-2 validated) -------------------------
+SERIES_1 = "#2a78d6"     # blue
+SERIES_2 = "#eb6834"     # orange
+INK = "#0b0b0b"          # primary text
+INK_2 = "#52514e"        # secondary text, axes
+GRID = "#e4e3df"         # faint grid
 SURFACE = "#ffffff"
 
 plt.rcParams.update({
@@ -59,7 +60,7 @@ KEY_SETS = 5
 
 
 def de_num(x, digits=0):
-    """Almanca sayı biçimi: ondalık virgül."""
+    """German number format: decimal comma."""
     return f"{x:.{digits}f}".replace(".", ",")
 
 
@@ -68,7 +69,7 @@ def de_pct(digits=0):
 
 
 def range_bar(ax, x, lo, hi, color=INK_2):
-    """İnce min-max çizgisi (aralık)."""
+    """Thin min-max line (range)."""
     ax.plot([x, x], [lo, hi], color=color, linewidth=1.2, solid_capstyle="butt", zorder=3)
     for y in (lo, hi):
         ax.plot([x - 0.08, x + 0.08], [y, y], color=color, linewidth=1.2, zorder=3)
@@ -81,7 +82,7 @@ def save(fig, out, name):
     print(f"  {name}.png / .pdf")
 
 
-# --- Abbildung 1: verschobene Schlüssel 3 -> 4 --------------------------------------------------
+# --- Figure 1: moved keys 3 -> 4 ----------------------------------------------------------------
 
 def fig_rebalance(out, keys):
     labels, to_new, between_old, totals_range = [], [], [], []
@@ -90,7 +91,7 @@ def fig_rebalance(out, keys):
         for base in PORT_SETS:
             frac, between = movement(mode, v, keys, make_nodes(3, base), make_nodes(4, base))
             per_set.append((frac, between / len(keys)))
-        frac0, betw0 = per_set[0]                     # Portsatz 5000 als Balken
+        frac0, betw0 = per_set[0]                     # port set 5000 as bars
         labels.append(label)
         between_old.append(betw0)
         to_new.append(frac0 - betw0)
@@ -120,7 +121,7 @@ def fig_rebalance(out, keys):
     save(fig, out, "abb_rebalance")
 
 
-# --- Abbildung 2: Lastverteilung -------------------------------------------------------------
+# --- Figure 2: load distribution --------------------------------------------------------------
 
 def fig_distribution(out, keys):
     labels, med, lo, hi = [], [], [], []
@@ -152,10 +153,10 @@ def fig_distribution(out, keys):
     save(fig, out, "abb_verteilung")
 
 
-# --- Abbildung 3: erstes ERR FULL, Level 3 (1 Kopie) und Level 4 (2 Kopien) ------------------
+# --- Figure 3: first ERR FULL, Level 3 (1 copy) and Level 4 (2 copies) --------------------------
 
 def first_full_stats(mode, v, replicas):
-    """Median, Minimum, Maximum des ersten ERR FULL über KEY_SETS Schlüsselmengen (Ports 5000-5002)."""
+    """Median, minimum, maximum of the first ERR FULL over KEY_SETS key sets (ports 5000-5002)."""
     owners = make_owners(mode, nodes_for(5000), replicas, v)
     firsts = [predict_owners(owners, key_stream(ks), 0)[0] for ks in range(KEY_SETS)]
     return statistics.median(firsts), min(firsts), max(firsts)
@@ -190,12 +191,12 @@ def fig_first_full(out):
     save(fig, out, "abb_erstes_err_full")
 
 
-# --- Abbildung 5: Verfügbarkeit bei Knotenausfall (Level 3 vs. Level 4) ------------------------
+# --- Figure 5: availability when nodes fail (Level 3 vs. Level 4) -------------------------------
 
 def fig_availability(out, keys):
-    """Anteil nicht lesbarer Schlüssel, wenn 1 bzw. 2 der 3 Knoten ausfallen (Ring, 50 VN)."""
+    """Share of unreadable keys when 1 or 2 of the 3 nodes fail (ring, 50 VN)."""
     nodes = nodes_for(5000)
-    groups = [1, 2]                                   # ausgefallene Knoten
+    groups = [1, 2]                                   # failed nodes
     series = [(1, SERIES_1, "1 Kopie (Level 3)"), (2, SERIES_2, "2 Kopien (Level 4)")]
     w = 0.34
     fig, ax = plt.subplots(figsize=(6.4, 3.6))
@@ -218,17 +219,17 @@ def fig_availability(out, keys):
     ax.set_ylabel("nicht lesbare Schlüssel")
     ax.set_title("Verfügbarkeit bei Knotenausfall")
     ax.legend(loc="upper left")
-    n = f"{len(keys):,}".replace(",", ".")            # 10.000 (deutsche Tausendertrennung)
+    n = f"{len(keys):,}".replace(",", ".")            # 10.000 (German thousands separator)
     fig.text(0, -0.08, f"Ring, 50 VN, Ports 5000–5002; {n} Schlüssel (Vorhersage). Balken: Mittel über alle "
              "Ausfallkombinationen, Linie: Spannweite.\nMessung auf echten Servern (250 Schlüssel) = Vorhersage "
              "in allen Szenarien.", color=INK_2, fontsize=8)
     save(fig, out, "abb_verfuegbarkeit")
 
 
-# --- Abbildung 4: Latenz (Level 2) -------------------------------------------------------------
+# --- Figure 4: latency (Level 2) ---------------------------------------------------------------
 
-# Windows 11, Python 3.13.15, 1.000 SET je Konfiguration, Median aus 3 Clustern (notlar.md, 2026-11-20).
-# 100 Zeichen: zwei getrennte Läufe -> Balken = Mittelwert, Linie = beide Läufe.
+# Windows 11, Python 3.13.15, 1,000 SETs per configuration, median of 3 clusters (notlar.md, 2026-11-20).
+# 100 characters: two separate runs -> bar = mean, line = both runs.
 LATENCY_100 = {1: (0.030, 0.028), 2: (0.063, 0.060), 3: (0.090, 0.098)}
 LATENCY_4080 = {1: 0.032, 2: 0.064, 3: 0.103}
 
@@ -260,10 +261,10 @@ def fig_latency(out):
     save(fig, out, "abb_latenz")
 
 
-# --- Abbildung: Selbstheilung (Level 5), Zeitleiste vom Absturz bis zu 2 Kopien ---------------
+# --- Figure: self-healing (Level 5), timeline from the crash to 2 copies ------------------------
 
 def load_repair_rows(path):
-    """Zeilen von tests/measure_repair.py --csv; leere Felder (z. B. keine Wahl) -> None."""
+    """Rows of tests/measure_repair.py --csv; empty fields (e.g. no election) -> None."""
     import csv
     with open(path, encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
@@ -274,12 +275,12 @@ def load_repair_rows(path):
 
 
 def fig_selbstheilung(out, csv_path):
-    """Zeitleiste je Szenario: Absturz (0) -> Erkennung -> (Wahl) -> View -> 2 Kopien.
+    """Timeline per scenario: crash (0) -> detection -> (election) -> view -> 2 copies.
 
-    Punkt = Median, Linie = Min-Max der Wiederholungen. Daten: measure_repair.py --csv.
+    Dot = median, line = min-max of the repetitions. Data: measure_repair.py --csv.
     """
     if not os.path.exists(csv_path):
-        print(f"  abb_selbstheilung übersprungen: {csv_path} fehlt "
+        print(f"  abb_selbstheilung skipped: {csv_path} is missing "
               f"(python -m tests.measure_repair --csv {csv_path})")
         return
     rows = load_repair_rows(csv_path)
@@ -300,7 +301,7 @@ def fig_selbstheilung(out, csv_path):
                 continue
             med = statistics.median(values)
             ax.plot([min(values), max(values)], [y, y], color=colors[field], linewidth=1.4, zorder=2)
-            # Wahl und View fallen fast zusammen: Raute (groß) unter dem Kreis bleibt sichtbar
+            # Election and view almost coincide: the (large) diamond under the circle stays visible
             marker, size = ("D", 10) if field == "election" else ("o", 7)
             ax.plot(med, y, marker, color=colors[field], markersize=size, zorder=3 + i,
                     label=name if y == 1 or kind == "leader" else None)
@@ -331,14 +332,14 @@ def fig_selbstheilung(out, csv_path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Rapor grafikleri (PNG + PDF)")
+    parser = argparse.ArgumentParser(description="Figures for the report (PNG + PDF)")
     parser.add_argument("--out", default=os.path.join("docs", "figures"))
     parser.add_argument("--repair-csv", default=os.path.join("docs", "messung_selbstheilung.csv"),
                         help="Level 5: output of measure_repair.py --csv (Windows run)")
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
     keys = make_keys(10000)
-    print(f"Grafikler -> {args.out}")
+    print(f"Figures -> {args.out}")
     fig_rebalance(args.out, keys)
     fig_distribution(args.out, keys)
     fig_first_full(args.out)

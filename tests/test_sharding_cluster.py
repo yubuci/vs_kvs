@@ -1,15 +1,15 @@
-"""Level 3 entegrasyon testleri: gerçek 3 sunucu, sharding (--cluster), ayrı süreçler.
+"""Level 3 integration tests: 3 real servers, sharding (--cluster), separate processes.
 
-Her test kendi boş portlarını işletim sisteminden alır. Dağılım portlara bağlı olduğu için
-(sanal noktalar sunucu adının hash'iyle yerleşir) testler sabit sayılar beklemez:
-seçilen portlarla dağılımı make_placement ile ÖNCEDEN hesaplar ve sunucuların TAM OLARAK
-buna uymasını bekler. Böylece şanssız bir port kümesinde (bir sunucu 256'yı aşıyor) de
-doğru çalışırlar ve kontrol, "yaklaşık doğru" yerine "birebir doğru" olur.
+Every test gets its own free ports from the operating system. Since the distribution depends on the
+ports (the virtual points are placed by the hash of the server name), the tests do not expect fixed
+numbers: they compute the distribution for the chosen ports BEFOREHAND with make_placement and expect
+the servers to match it EXACTLY. So they also work on an unlucky port set (one server exceeds 256),
+and the check is "exactly right" instead of "roughly right".
 
-Client olarak KVClient + make_placement kullanılır (Öğrenci2'nin ShardedClient'ını beklemez).
-ShardedClient varsa onu sınayan test de çalışır, yoksa atlanır.
+KVClient + make_placement are used as the client (no need to wait for ShardedClient).
+If ShardedClient exists, the test for it runs too, otherwise it is skipped.
 
-Çalıştırma (depo kökünden; 15-30 sn):
+Run (from the repository root; 15-30 s):
     python -m unittest tests.test_sharding_cluster -v
 """
 
@@ -24,7 +24,7 @@ from common.ring import make_placement, node_id
 from scripts.start_cluster import start_cluster, stop_cluster, write_shard_config
 
 try:
-    from client.client import ShardedClient        # Öğrenci2, Level 3 Aşama B
+    from client.client import ShardedClient        # Level 3, stage B
 except ImportError:
     ShardedClient = None
 
@@ -49,7 +49,7 @@ def port_of(node):
 
 
 class ShardingClusterBase:
-    """Ortak testler; alt sınıflar MODE'u belirler ("ring" ya da "modn")."""
+    """Common tests; subclasses set MODE ("ring" or "modn")."""
 
     MODE = None
 
@@ -70,10 +70,10 @@ class ShardingClusterBase:
         stop_cluster(self.running)
         self.tmp.cleanup()
 
-    # --- yardımcılar ----------------------------------------------------------------------
+    # --- helpers --------------------------------------------------------------------------
 
     def client(self, port):
-        """Sunucu başına tek, açık tutulan bağlantı."""
+        """A single connection per server, kept open."""
         if port not in self.clients:
             self.clients[port] = KVClient(HOST, port, timeout=5)
         return self.clients[port]
@@ -85,7 +85,7 @@ class ShardingClusterBase:
         return [p for p in self.ports if p != self.owner_port(key)]
 
     def expected(self, keys):
-        """Sırayla yazılınca beklenen cevaplar ve sunucu başına kayıt sayısı (tahmin)."""
+        """Expected answers when writing one after another, and records per server (prediction)."""
         counts = {p: 0 for p in self.ports}
         answers = []
         for k in keys:
@@ -98,38 +98,38 @@ class ShardingClusterBase:
         return answers, counts
 
     def write_to_owners(self, keys):
-        return [self.client(self.owner_port(k)).send_command(f"SET {k} değer {k}") for k in keys]
+        return [self.client(self.owner_port(k)).send_command(f"SET {k} value {k}") for k in keys]
 
     def stats(self, port):
         return int(self.client(port).send_command("STATS").split()[1])
 
-    # --- testler --------------------------------------------------------------------------
+    # --- tests ----------------------------------------------------------------------------
 
-    def test_600_key_tahmine_birebir_uyuyor(self):
+    def test_600_keys_match_the_prediction_exactly(self):
         keys = [f"k{i:04d}" for i in range(600)]
         exp_answers, exp_counts = self.expected(keys)
         self.assertEqual(self.write_to_owners(keys), exp_answers)
         self.assertEqual({p: self.stats(p) for p in self.ports}, exp_counts)
-        # Level 3'ün amacı: toplam, tek sunucunun sınırını (256) aşıyor
+        # The point of Level 3: the total exceeds the limit of a single server (256)
         self.assertGreater(sum(exp_counts.values()), MAX_KEYS)
 
-    def test_her_key_yalnizca_sahibinde(self):
+    def test_every_key_only_on_its_owner(self):
         keys = [f"a{i:03d}" for i in range(100)]
         self.assertEqual(self.write_to_owners(keys), [RESP_OK] * len(keys))
         for k in keys:
-            self.assertEqual(self.client(self.owner_port(k)).send_command(f"GET {k}"), f"VALUE değer {k}")
+            self.assertEqual(self.client(self.owner_port(k)).send_command(f"GET {k}"), f"VALUE value {k}")
             for p in self.others(k):
                 self.assertEqual(self.client(p).send_command(f"GET {k}"),
                                  f"ERR WRONG_NODE {self.owner_port(k)}", (k, p))
 
-    def test_yanlis_sunucuya_set_yazilmaz(self):
-        k = "yanlis1"
+    def test_set_on_wrong_server_not_written(self):
+        k = "wrong1"
         wrong = self.others(k)[0]
         self.assertEqual(self.client(wrong).send_command(f"SET {k} x"), f"ERR WRONG_NODE {self.owner_port(k)}")
         self.assertEqual(self.stats(wrong), 0)
         self.assertEqual(self.client(self.owner_port(k)).send_command(f"GET {k}"), "NOT_FOUND")
 
-    def test_bir_sunucu_kapali_yalnizca_onun_keyleri_okunamaz(self):
+    def test_one_server_down_only_its_keys_unreadable(self):
         keys = [f"b{i:03d}" for i in range(150)]
         self.assertEqual(self.write_to_owners(keys), [RESP_OK] * len(keys))
         dead = self.ports[0]
@@ -141,15 +141,15 @@ class ShardingClusterBase:
         readable = 0
         for k in keys:
             if self.owner_port(k) == dead:
-                with self.assertRaises(KVError):          # sahibi kapalı: replikasyon yok (Level 4)
+                with self.assertRaises(KVError):          # the owner is down: no replication (Level 4)
                     with KVClient(HOST, dead, timeout=1) as c:
                         c.send_command(f"GET {k}")
             else:
-                self.assertEqual(self.client(self.owner_port(k)).send_command(f"GET {k}"), f"VALUE değer {k}")
+                self.assertEqual(self.client(self.owner_port(k)).send_command(f"GET {k}"), f"VALUE value {k}")
                 readable += 1
         self.assertEqual(readable, sum(1 for k in keys if self.owner_port(k) != dead))
 
-    @unittest.skipIf(ShardedClient is None, "ShardedClient henüz yok (Öğrenci2, Level 3 Aşama B)")
+    @unittest.skipIf(ShardedClient is None, "ShardedClient does not exist yet (Level 3, stage B)")
     def test_sharded_client(self):
         keys = [f"c{i:03d}" for i in range(300)]
         exp_answers, exp_counts = self.expected(keys)

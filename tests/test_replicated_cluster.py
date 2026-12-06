@@ -1,17 +1,17 @@
-"""Level 4 entegrasyon testleri: gerçek 3 sunucu, sharding + replikasyon (replicas = 2).
+"""Level 4 integration tests: 3 real servers, sharding + replication (replicas = 2).
 
-Level 3 testleri gibi (test_sharding_cluster.py) her test kendi boş portlarını alır ve
-beklenen durumu make_owners ile ÖNCEDEN hesaplar: hangi key hangi iki sunucuda, her
-sunucuda kaç kayıt, kapasite dolunca tam olarak hangi key'ler reddedilir. Sunucuların
-buna BİREBİR uyması beklenir.
+Like the Level 3 tests (test_sharding_cluster.py), every test takes its own free ports and computes
+the expected state BEFOREHAND with make_owners: which key is on which two servers, how many records
+on every server, exactly which keys are rejected when the capacity is full. The servers are expected
+to match this EXACTLY.
 
-Okumalar çoğunlukla doğrudan sunuculara (KVClient) yapılır, ShardedClient'ın failover'ı
-yerine: Windows kapalı bir porta bağlanmayı ~2 sn bekletiyor; her key için önce kapalı
-sahibe gitmek testi dakikalarca uzatırdı. "Ayakta kalan sahip değeri veriyor" ile "client
-failover yapıp değeri alıyor" aynı şeyi gösterir; client'ın failover'ı ayrıca küçük bir
-örnekle sınanır (test_client_failover_ornegi).
+Reads mostly go directly to the servers (KVClient) instead of through ShardedClient's failover:
+Windows makes a connection to a closed port wait ~2 s; going to the dead owner first for every key
+would make the test take minutes. "The surviving owner returns the value" and "the client fails over
+and gets the value" show the same thing; the client's failover is tested separately with a small
+example (test_client_failover_example).
 
-Çalıştırma (depo kökünden; ~30-60 sn):
+Run (from the repository root; ~30-60 s):
     python -m unittest tests.test_replicated_cluster -v
 """
 
@@ -28,16 +28,16 @@ from scripts.start_cluster import (
 from tests.test_sharding_cluster import HOST, free_ports, port_of
 
 VNODES = 50
-N_KEYS = 250             # 3 sunucu, 2 kopya: sunucu başına ~167 kayıt, 256'nın altında
-# Doğrudan sorular için cevap bekleme süresi. Okumalar kapalı sunucuya hiç gitmez, ama bir
-# sahip kapalıyken YAZMA, sunucunun o sahibe REPL denemesini bekler: Windows'ta kapalı porta
-# bağlanmak, Replicator'ın 1 sn'lik timeout'unu doldurur (sonra sahip "behind" olur ve sonraki
-# yazmalar beklemez). Client da 1 sn bekleseydi ilk yazma cevabı yetişmezdi (Windows'ta görüldü).
+N_KEYS = 250             # 3 servers, 2 copies: ~167 records per server, below 256
+# Time to wait for answers to direct questions. Reads never go to a dead server, but a
+# WRITE while an owner is down waits for the server's REPL attempt to that owner: on Windows,
+# connecting to a closed port uses up the Replicator's 1 s timeout (then the owner becomes "behind"
+# and later writes do not wait). If the client also waited only 1 s, the first write's answer would not make it (seen on Windows).
 TIMEOUT = 5.0
 
 
 class ReplicatedClusterBase(unittest.TestCase):
-    """Her test kendi kümesini açar; self.cluster() ile aynı test içinde yenisi açılabilir."""
+    """Every test starts its own cluster; self.cluster() can start a new one within the same test."""
 
     REPLICAS = 2
 
@@ -51,7 +51,7 @@ class ReplicatedClusterBase(unittest.TestCase):
         self.tmp.cleanup()
 
     def cluster(self):
-        """Yeni boş portlarla yeni bir küme (varsa eskisi kapatılır)."""
+        """A new cluster on new free ports (the old one, if any, is stopped)."""
         stop_cluster(self.running)
         self.ports = free_ports(3)
         servers = [{"host": HOST, "port": p} for p in self.ports]
@@ -62,9 +62,9 @@ class ReplicatedClusterBase(unittest.TestCase):
         write_shard_config(path, servers, replicas=self.REPLICAS)
         self.running = start_cluster(servers, cluster_file=path, quiet=True)
         for p in self.ports:
-            self.assertTrue(wait_synced(HOST, p), f"{p} açılışta toparlanmayı bitirmedi")
+            self.assertTrue(wait_synced(HOST, p), f"{p} did not finish its start-up recovery")
 
-    # --- yardımcılar --------------------------------------------------------------
+    # --- helpers --------------------------------------------------------------------
 
     def ask(self, port, line):
         with KVClient(HOST, port, timeout=TIMEOUT) as c:
@@ -74,7 +74,7 @@ class ReplicatedClusterBase(unittest.TestCase):
         return [port_of(n) for n in self.owners(key)]
 
     def write(self, keys, value_of=lambda k: f"v_{k}"):
-        """Her key'i ilk sahibine yazar. Dönüş: {key: cevap}."""
+        """Writes every key to its first owner. Returns: {key: answer}."""
         return {k: self.ask(self.owner_ports(k)[0], f"SET {k} {value_of(k)}") for k in keys}
 
     def predicted_counts(self, keys):
@@ -85,7 +85,7 @@ class ReplicatedClusterBase(unittest.TestCase):
         return counts
 
     def unreadable(self, keys, down, value_of=lambda k: f"v_{k}"):
-        """Kapalı olmayan sahiplerin HİÇBİRİ doğru değeri vermeyen key'ler."""
+        """Keys for which NONE of the owners that are up returns the right value."""
         lost = []
         for k in keys:
             alive = [p for p in self.owner_ports(k) if p not in down]
@@ -96,38 +96,38 @@ class ReplicatedClusterBase(unittest.TestCase):
 
 class TestReplicatedCluster(ReplicatedClusterBase):
 
-    def test_her_key_tam_olarak_iki_sahipte(self):
+    def test_every_key_on_exactly_two_owners(self):
         keys = [f"k{i}" for i in range(N_KEYS)]
         self.assertEqual(set(self.write(keys).values()), {RESP_OK})
         for k in keys:
             owners = self.owner_ports(k)
             self.assertEqual(len(set(owners)), 2)
             for p in owners:
-                self.assertEqual(self.ask(p, f"GET {k}"), f"VALUE v_{k}", f"{k} sahibi {p}'de yok")
+                self.assertEqual(self.ask(p, f"GET {k}"), f"VALUE v_{k}", f"{k} is missing on its owner {p}")
             third = next(p for p in self.ports if p not in owners)
             self.assertEqual(self.ask(third, f"GET {k}"), f"ERR WRONG_NODE {owners[0]}")
 
-    def test_stats_tahminle_birebir(self):
+    def test_stats_match_the_prediction(self):
         keys = [f"k{i}" for i in range(N_KEYS)]
         self.write(keys)
         expected = self.predicted_counts(keys)
         actual = {p: int(self.ask(p, "STATS").split()[1]) for p in self.ports}
         self.assertEqual(actual, expected)
-        self.assertEqual(sum(actual.values()), 2 * N_KEYS)      # STATS kopya sayar
+        self.assertEqual(sum(actual.values()), 2 * N_KEYS)      # STATS counts copies
 
-    def test_yedege_yazilan_da_kopyalanir(self):
-        # İki sahip de yazma kabul eder (3.1); yedeğe yazılan key ilk sahibe REPL ile gider
+    def test_write_to_backup_is_copied_too(self):
+        # Both owners accept writes (3.1); a key written to the backup goes to the first owner with REPL
         keys = [f"y{i}" for i in range(40)]
         for k in keys:
             self.assertEqual(self.ask(self.owner_ports(k)[1], f"SET {k} v_{k}"), RESP_OK)
         for k in keys:
             self.assertEqual(self.ask(self.owner_ports(k)[0], f"GET {k}"), f"VALUE v_{k}")
 
-    def test_bir_sunucu_kapaliyken_hicbir_key_kaybolmaz(self):
-        # Hedef: 0 (Level 3'te ~%33). Her sunucu için ayrı, taze küme.
+    def test_no_key_lost_with_one_server_down(self):
+        # Target: 0 (~33 % in Level 3). A separate, fresh cluster for every server.
         keys = [f"k{i}" for i in range(N_KEYS)]
         for i in range(3):
-            with self.subTest(kapali=i):
+            with self.subTest(down=i):
                 if i:
                     self.cluster()
                 self.write(keys)
@@ -135,8 +135,8 @@ class TestReplicatedCluster(ReplicatedClusterBase):
                 stop_server(self.running, down)
                 self.assertEqual(self.unreadable(keys, {down}), [])
 
-    def test_iki_sunucu_kapaliyken_kayip_tahminle_birebir(self):
-        # İki sahibi birden kapalı olan key'ler okunamaz; tam olarak onlar (N = 2 tek arızaya dayanır)
+    def test_loss_with_two_servers_down_matches_prediction(self):
+        # Keys whose two owners are both down are unreadable; exactly those (N = 2 survives a single failure)
         keys = [f"k{i}" for i in range(N_KEYS)]
         self.write(keys)
         down = set(self.ports[:2])
@@ -146,9 +146,9 @@ class TestReplicatedCluster(ReplicatedClusterBase):
         self.assertEqual(self.unreadable(keys, down), expected)
         self.assertGreater(len(expected), 0)
 
-    def test_kapasite_dolunca_tek_kopyada_key_kalmaz(self):
-        # Sırayla yaz; bir sahibi dolu olan key ERR FULL almalı ve hiçbir yerde kalmamalı.
-        # Hangi key'lerin kabul edileceği make_owners ile birebir tahmin edilir.
+    def test_no_single_copy_key_when_capacity_full(self):
+        # Write one after another; a key with a full owner must get ERR FULL and stay nowhere.
+        # Which keys are accepted is predicted exactly with make_owners.
         keys = [f"f{i}" for i in range(600)]
         counts = {p: 0 for p in self.ports}
         expected = {}
@@ -160,19 +160,19 @@ class TestReplicatedCluster(ReplicatedClusterBase):
                 expected[k] = RESP_OK
                 for p in owners:
                     counts[p] += 1
-        self.assertIn(ERR_FULL, expected.values())              # bu test gerçekten doluyor
+        self.assertIn(ERR_FULL, expected.values())              # this test really fills up
         self.assertEqual(self.write(keys), expected)
         for k in keys:
             for p in self.owner_ports(k):
                 got = self.ask(p, f"GET {k}")
                 if expected[k] == RESP_OK:
-                    self.assertEqual(got, f"VALUE v_{k}", f"{k} {p}'de eksik")
+                    self.assertEqual(got, f"VALUE v_{k}", f"{k} is missing on {p}")
                 else:
-                    self.assertEqual(got, "NOT_FOUND", f"reddedilen {k} {p}'de kalmış")
+                    self.assertEqual(got, "NOT_FOUND", f"rejected {k} remained on {p}")
         self.assertEqual({p: int(self.ask(p, "STATS").split()[1]) for p in self.ports}, counts)
 
-    def test_client_failover_ornegi(self):
-        # Küçük bir örnekle ShardedClient: ilk sahibi kapalı key'ler yedekten okunur
+    def test_client_failover_example(self):
+        # ShardedClient with a small example: keys whose first owner is down are read from the backup
         keys = [f"k{i}" for i in range(N_KEYS)]
         self.write(keys)
         down = self.ports[0]
@@ -186,13 +186,13 @@ class TestReplicatedCluster(ReplicatedClusterBase):
 
 
 class TestRecovery(ReplicatedClusterBase):
-    """Yeniden başlayan sunucu toparlanır (recover_from_peers + ERR SYNCING)."""
+    """A restarting server recovers (recover_from_peers + ERR SYNCING)."""
 
     def restart(self, port):
         restart_server(self.running, port, quiet=True)
-        self.assertTrue(wait_synced(HOST, port), f"{port} toparlanmayı bitirmedi")
+        self.assertTrue(wait_synced(HOST, port), f"{port} did not finish recovery")
 
-    def test_yeniden_baslayan_sunucu_keylerini_geri_alir(self):
+    def test_restarted_server_recovers_its_keys(self):
         keys = [f"k{i}" for i in range(N_KEYS)]
         self.write(keys)
         a = self.ports[0]
@@ -201,10 +201,10 @@ class TestRecovery(ReplicatedClusterBase):
         mine = [k for k in keys if a in self.owner_ports(k)]
         for k in mine:
             self.assertEqual(self.ask(a, f"GET {k}"), f"VALUE v_{k}")
-        # Başkalarının key'leriyle dolmadı: tam olarak kendi kayıtları
+        # It did not fill up with other servers' keys: exactly its own records
         self.assertEqual(self.ask(a, "STATS"), f"STATS {len(mine)}")
 
-    def test_kapaliyken_yazilan_key_geri_gelince_sahipte(self):
+    def test_key_written_while_down_on_owner_when_back(self):
         keys = [f"k{i}" for i in range(N_KEYS)]
         self.write(keys)
         a = self.ports[0]
@@ -212,35 +212,35 @@ class TestRecovery(ReplicatedClusterBase):
         mine = [k for k in keys if a in self.owner_ports(k)]
         new = [f"n{i}" for i in range(200) if a in self.owner_ports(f"n{i}")][:20]
         other = lambda k: next(p for p in self.owner_ports(k) if p != a)
-        for k in mine[:20]:                                     # güncelleme
-            self.assertEqual(self.ask(other(k), f"SET {k} yeni_{k}"), RESP_OK)
-        for k in new:                                           # yeni key
+        for k in mine[:20]:                                     # update
+            self.assertEqual(self.ask(other(k), f"SET {k} new_{k}"), RESP_OK)
+        for k in new:                                           # new key
             self.assertEqual(self.ask(other(k), f"SET {k} v_{k}"), RESP_OK)
         self.restart(a)
         for k in mine[:20]:
-            self.assertEqual(self.ask(a, f"GET {k}"), f"VALUE yeni_{k}")
+            self.assertEqual(self.ask(a, f"GET {k}"), f"VALUE new_{k}")
         for k in new:
             self.assertEqual(self.ask(a, f"GET {k}"), f"VALUE v_{k}")
 
-    def test_lamport_toparlanmadan_sonraki_yazma_kazanir(self):
-        # Sahip kapalıyken yedeğe yazılır; sahip dönünce sahibe yazılan DAHA YENİ değer
-        # yedekte de kazanmalı. Sahibin saati toparlanırken ilerlemezse, yeni yazmanın seq'i
-        # küçük kalır ve yedek onu "eski" sanıp atar (Lamport saati tam bunu önler).
+    def test_lamport_write_after_recovery_wins(self):
+        # While the owner is down, the write goes to the backup; when the owner is back, the NEWER value
+        # written to the owner must win on the backup too. If the owner's clock did not advance during
+        # recovery, the new write's seq would stay small and the backup would drop it as "old" (the Lamport clock prevents exactly this).
         k = next(f"l{i}" for i in range(500) if self.owner_ports(f"l{i}")[0] == self.ports[0])
         a, b = self.owner_ports(k)
-        for i in range(30):                                     # yedeğin saatini ilerlet
-            self.ask(b, f"SET {k} eski{i}")
+        for i in range(30):                                     # advance the backup's clock
+            self.ask(b, f"SET {k} old{i}")
         stop_server(self.running, a)
         self.assertEqual(self.ask(b, f"SET {k} kapaliyken"), RESP_OK)
         self.restart(a)
         self.assertEqual(self.ask(a, f"GET {k}"), "VALUE kapaliyken")
-        self.assertEqual(self.ask(a, f"SET {k} son"), RESP_OK)
-        self.assertEqual(self.ask(a, f"GET {k}"), "VALUE son")
-        self.assertEqual(self.ask(b, f"GET {k}"), "VALUE son")
+        self.assertEqual(self.ask(a, f"SET {k} last"), RESP_OK)
+        self.assertEqual(self.ask(a, f"GET {k}"), "VALUE last")
+        self.assertEqual(self.ask(b, f"GET {k}"), "VALUE last")
 
-    def test_her_sunucu_sirayla_kapanip_doner(self):
-        # Üç sunucu sırayla çöküp dönüyor; her adımda hiçbir key kaybolmuyor, en sonda
-        # her sunucu tahmin edilen sayıda kayıt taşıyor (toparlanma eksiksiz)
+    def test_every_server_goes_down_and_back_in_turn(self):
+        # The three servers crash and come back one after another; at no step is a key lost, and at the end
+        # every server holds the predicted number of records (complete recovery)
         keys = [f"k{i}" for i in range(N_KEYS)]
         self.write(keys)
         for p in self.ports:
@@ -250,8 +250,8 @@ class TestRecovery(ReplicatedClusterBase):
         expected = self.predicted_counts(keys)
         self.assertEqual({p: int(self.ask(p, "STATS").split()[1]) for p in self.ports}, expected)
 
-    def test_tek_sahibi_kalan_key_kopyasini_geri_kazanir(self):
-        # a kapalıyken yazılan key yalnızca b'de; a dönünce b kapanırsa key a'dan okunmalı
+    def test_key_with_one_owner_left_gets_copy_back(self):
+        # a key written while a was down is only on b; if b goes down after a comes back, the key must be read from a
         a = self.ports[0]
         stop_server(self.running, a)
         keys = [f"t{i}" for i in range(300) if a in self.owner_ports(f"t{i}")][:20]
@@ -265,25 +265,25 @@ class TestRecovery(ReplicatedClusterBase):
             self.assertEqual(self.ask(a, f"GET {k}"), f"VALUE v_{k}")
 
 
-class TestReplicasBir(ReplicatedClusterBase):
-    """replicas = 1: Level 3 ile aynı davranış (REPL yok, SYNC yok)."""
+class TestReplicasOne(ReplicatedClusterBase):
+    """replicas = 1: the same behaviour as Level 3 (no REPL, no SYNC)."""
 
     REPLICAS = 1
 
-    def test_key_yalnizca_sahibinde(self):
+    def test_key_only_on_its_owner(self):
         keys = [f"k{i}" for i in range(100)]
         self.write(keys)
         self.assertEqual(sum(int(self.ask(p, "STATS").split()[1]) for p in self.ports), 100)
 
-    def test_yeniden_baslayan_sunucu_bos_ve_hemen_hazir(self):
+    def test_restarted_server_empty_and_ready_at_once(self):
         keys = [f"k{i}" for i in range(100)]
         self.write(keys)
         a = self.ports[0]
         stop_server(self.running, a)
         restart_server(self.running, a, quiet=True)
-        self.assertEqual(self.ask(a, "STATS"), "STATS 0")       # Level 3: toparlanma yok
+        self.assertEqual(self.ask(a, "STATS"), "STATS 0")       # Level 3: no recovery
         k = next(k for k in keys if self.owner_ports(k)[0] == a)
-        self.assertEqual(self.ask(a, f"GET {k}"), "NOT_FOUND")  # ERR SYNCING değil
+        self.assertEqual(self.ask(a, f"GET {k}"), "NOT_FOUND")  # not ERR SYNCING
 
 
 if __name__ == "__main__":

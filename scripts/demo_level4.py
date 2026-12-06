@@ -6,7 +6,7 @@ Run (from the repository root):
     python -m scripts.demo_level4 --verbose           # also list who answered every single key
     python -m scripts.demo_level4 --stop 5001         # stop another server instead of the first one
 
-What it shows, in order (plan 6, Aşama C):
+What it shows, in order (plan 6, stage C):
   1. 250 keys are written; every key is stored on its owner AND its backup, so the servers
      together hold about 500 records (STATS per server).
   2. One server stops: ALL 250 keys are still readable. For every key the demo shows who
@@ -46,7 +46,7 @@ def key_name(i):
 
 
 def new_key_name(i):
-    return f"neu{i}"
+    return f"new{i}"
 
 
 class Check:
@@ -57,7 +57,7 @@ class Check:
         self.failed = []
 
     def __call__(self, ok, text):
-        self.out(f"   [{'OK' if ok else 'HATA'}] {text}")
+        self.out(f"   [{'OK' if ok else 'FAIL'}] {text}")
         if not ok:
             self.failed.append(text)
         return ok
@@ -165,7 +165,7 @@ def run_demo(config, stop_port=None, key_count=KEY_COUNT, verbose=False, out=pri
 
         out("")
         if check.failed:
-            out(f"{len(check.failed)} check(s) failed (see HATA above).")
+            out(f"{len(check.failed)} check(s) failed (see FAIL above).")
         else:
             out("All checks passed: one server down loses no key, and a restarted server catches up.")
         return {"failed": check.failed, "unreadable_while_down": len(unreadable),
@@ -189,7 +189,7 @@ def main():
         config["path"] = args.config
         summary = run_demo(config, args.stop, args.keys, args.verbose)
     except (ConfigError, ClusterError, KVError) as e:
-        print(f"Hata: {e}", file=sys.stderr)
+        print(f"Error: {e}", file=sys.stderr)
         raise SystemExit(2)
     except KeyboardInterrupt:
         raise SystemExit(130)

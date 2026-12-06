@@ -1,20 +1,20 @@
 """
-Key-Value-Store client'ı.
+Client for the key-value store.
 
-Dört mod:
-    Tek komut:  python -m client.client --port 5000 SET k1 merhaba dünya
-                python -m client.client --port 5000 GET k1
-    Shell:      python -m client.client --port 5000        (komut verilmezse)
-    Küme (L2):  python -m client.client --servers servers.json SET k1 merhaba
-    Shard (L3): python -m client.client --cluster servers_level3.json SET k1 merhaba
-                python -m client.client --cluster servers_level3.json --placement modn GET k1
-    Shard (L4): python -m client.client --cluster servers_level4.json SET k1 merhaba
-                ("replicas": 2 dosyada: key'in iki kopyası var, sahibi kapalıysa yedeğe gidilir)
-    Level 5:    python -m client.client --cluster servers_level5.json LEADER
-                (her sunucuya "leader kim?" sorulur; özet + sunucu başına satır yazılır)
+Modes:
+    Single command: python -m client.client --port 5000 SET k1 hello world
+                    python -m client.client --port 5000 GET k1
+    Shell:          python -m client.client --port 5000        (when no command is given)
+    Cluster (L2):   python -m client.client --servers servers.json SET k1 hello
+    Shard (L3):     python -m client.client --cluster servers_level3.json SET k1 hello
+                    python -m client.client --cluster servers_level3.json --placement modn GET k1
+    Shard (L4):     python -m client.client --cluster servers_level4.json SET k1 hello
+                    ("replicas": 2 in the file: every key has two copies; if the owner is down, the backup is used)
+    Level 5:        python -m client.client --cluster servers_level5.json LEADER
+                    (every server is asked "who is the leader?"; a summary + one line per server is printed)
 
-Client satırı olduğu gibi sunucuya gönderir; doğrulamada son söz sunucunundur.
-Küme modunda yalnızca "komut SET mi?" sorusuna bakılır (yönlendirme için).
+The client sends the line to the server as it is; the server has the final say on validation.
+In cluster mode the client only checks "is the command a SET?" (for routing).
 """
 
 import argparse
@@ -28,28 +28,27 @@ from common.protocol import (
 )
 from common.ring import DEFAULT_VNODES, make_owners, node_id
 
-TIMEOUT = 3.0   # saniye; bağlanma ve cevap bekleme için (docs/protokol.md)
+TIMEOUT = 3.0   # seconds; for connecting and for waiting for an answer (docs/protokol.md)
 
 
 class KVError(Exception):
-    """Sunucuya ulaşılamadı ya da bağlantı koptu."""
+    """The server could not be reached or the connection broke."""
 
 
 class KVTimeout(KVError):
-    """Sunucu zamanında cevap vermedi (bağlantı açıktı ama cevap gelmedi).
+    """The server did not answer in time (the connection was open but no answer came).
 
-    KVError'un alt sınıfı: `except KVError` yazan eski kodlar değişmeden çalışır.
-    Ayrı bir sınıf olmasının nedeni send_command()'daki yeniden deneme kuralı (aşağıda).
+    Subclass of KVError: old code that catches `except KVError` keeps working unchanged.
+    It is a separate class because of the retry rule in send_command() (below).
     """
 
 
 class KVClient:
-    """Sunucuyla tek bir TCP bağlantısı üzerinden konuşur.
+    """Talks to a server over a single TCP connection.
 
-    Bağlantı ilk komutta açılır ve açık tutulur (shell modunda art arda komut).
-    Yük testi ve Replicator bu sınıfı kullanır. Thread-safe DEĞİLDİR: aynı
-    nesneyi birden fazla thread kullanacaksa kilit çağıranın işidir
-    (Replicator bunu her backup için ayrı bir kilitle yapar).
+    The connection is opened with the first command and kept open (several commands in shell mode).
+    Used by the load test and the Replicator. NOT thread-safe: if several threads use the same
+    object, locking is the caller's job (the Replicator does this with a separate lock per backup).
     """
 
     def __init__(self, host, port, timeout=TIMEOUT):
@@ -60,7 +59,7 @@ class KVClient:
         self._reader = None
 
     def describe(self):
-        """Kullanıcıya gösterilecek kısa ad: 'host:port'."""
+        """Short name shown to the user: 'host:port'."""
         return f"{self.host}:{self.port}"
 
     def connect(self):
@@ -68,8 +67,8 @@ class KVClient:
             self._sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
         except OSError as e:
             self._sock = None
-            raise KVError(f"Sunucuya ulaşılamıyor ({self.host}:{self.port}): {e}") from e
-        # Sunucudaki ile aynı çerçeveleme: satırlar yalnızca \n'de bölünür
+            raise KVError(f"Cannot reach server ({self.host}:{self.port}): {e}") from e
+        # Same framing as on the server: lines are split only at \n
         self._reader = self._sock.makefile("r", encoding=ENCODING, newline="\n")
 
     def close(self):
@@ -86,24 +85,23 @@ class KVClient:
         self._reader = None
 
     def send_command(self, line):
-        """Bir komut satırı gönderir ve sunucunun cevap satırını döndürür.
+        """Sends one command line and returns the server's answer line.
 
-        Açık bağlantı kopmuşsa (ör. sunucu yeniden başlatıldı) bir kez yeniden
-        bağlanıp komutu tekrar gönderir. SET ve GET tekrarlanınca aynı sonucu
-        verdiği için bu güvenlidir. Yine başarısız olursa KVError fırlatır.
+        If the open connection has broken (e.g. the server was restarted), it reconnects once and
+        sends the command again. This is safe because SET and GET give the same result when
+        repeated. If it fails again, KVError is raised.
 
-        ZAMAN AŞIMINDA YENİDEN DENEME YOK (KVTimeout): sunucu "kopmuş" değil,
-        "cevap vermiyor". Tekrar denemek bekleme süresini ikiye katlardı
-        (Replicator'da 1 sn yerine 2 sn) ve takılı kalmış bir sunucuya ikinci
-        kez aynı komutu yollardı. Hızlı başarısız olmak daha iyidir.
+        NO RETRY ON TIMEOUT (KVTimeout): the server is not "disconnected" but "not answering".
+        Retrying would double the waiting time (2 s instead of 1 s in the Replicator) and would
+        send the same command a second time to a server that is stuck. Failing fast is better.
         """
-        yeniden_dene = self._sock is not None   # yalnızca eski bir bağlantı kopmuşsa
+        retry = self._sock is not None   # only if an old connection has broken
         try:
             return self._send_once(line)
         except KVTimeout:
-            raise                                # zaman aşımı: tekrar deneme
+            raise                                # timeout: no retry
         except KVError:
-            if not yeniden_dene:
+            if not retry:
                 raise
         return self._send_once(line)
 
@@ -115,17 +113,17 @@ class KVClient:
             response = read_line(self._reader)
         except socket.timeout as e:
             self.close()
-            raise KVTimeout(f"Sunucu {self.timeout:g} sn içinde cevap vermedi") from e
+            raise KVTimeout(f"Server did not answer within {self.timeout:g} s") from e
         except (OSError, ValueError) as e:
             self.close()
-            raise KVError(f"Bağlantı koptu: {e}") from e
+            raise KVError(f"Connection broken: {e}") from e
 
-        if response is None:              # sunucu bağlantıyı kapattı
+        if response is None:              # the server closed the connection
             self.close()
-            raise KVError("Sunucu bağlantıyı kapattı")
+            raise KVError("Server closed the connection")
         return response
 
-    # with KVClient(...) as c:  kullanımı için
+    # for use as:  with KVClient(...) as c:
     def __enter__(self):
         return self
 
@@ -134,60 +132,60 @@ class KVClient:
 
 
 class ClusterClient:
-    """Level 2: servers.json'daki sunuculara komutları yönlendirir.
+    """Level 2: routes commands to the servers in servers.json.
 
-    Kurallar (Level 2 planı, bölüm 5):
-      SET                       -> primary'ye
-      GET, STATS (ve diğerleri) -> listedeki ilk ULAŞILABİLİR sunucuya
-      ERR NOT_PRIMARY <port>    -> o porta (cevabı veren sunucuyla aynı host) bağlanıp
-                                   komutu BİR KEZ tekrarlar
-      bağlantı hatası (okuma)   -> listedeki sıradaki sunucu denenir
-      hiçbiri ulaşılamıyor      -> KVError
+    Rules (Level 2 plan, section 5):
+      SET                        -> to the primary
+      GET, STATS (and others)    -> to the first REACHABLE server in the list
+      ERR NOT_PRIMARY <port>     -> connects to that port (same host as the server that answered)
+                                    and repeats the command ONCE
+      connection error (read)    -> the next server in the list is tried
+      none reachable             -> KVError
 
-    Yönlendirme kararı client'tadır (sunucular birbirini bilmeden de çalışır) ve
-    yalnızca ilk kelimeye bakar: protokol kuralları (key/value doğrulaması) burada
-    TEKRARLANMAZ, son söz yine sunucunundur.
+    The routing decision is made in the client (the servers work without knowing each other) and
+    looks only at the first word: protocol rules (key/value validation) are NOT repeated here,
+    the server still has the final say.
 
-    Primary'ye ulaşılamazsa SET başarısız olur: failover YOK, yeni primary seçilmez.
-    Bu Level 2'nin bilinen sınırıdır (Level 5'in gerekçesi). GET ise backup'tan gelir.
+    If the primary cannot be reached, SET fails: there is NO failover, no new primary is chosen.
+    This is the known limit of Level 2 (the reason for Level 5). GET is answered by a backup.
 
-    KVClient gibi thread-safe DEĞİLDİR.
+    Like KVClient, NOT thread-safe.
     """
 
     def __init__(self, servers, timeout=TIMEOUT):
-        # servers: load_servers() çıktısı. Sıra önemlidir (okuma bu sırayla denenir).
+        # servers: output of load_servers(). The order matters (reads are tried in this order).
         self._addresses = [(s["host"], s["port"]) for s in servers]
-        primary = primary_of(servers)                    # primary yoksa hemen ConfigError
+        primary = primary_of(servers)                    # no primary -> ConfigError right away
         self._primary_addr = (primary["host"], primary["port"])
         self._timeout = timeout
-        # Adres -> KVClient. Bağlantılar tembel açılır ve yeniden kullanılır.
-        # Yönlendirme listede olmayan bir port gösterirse onun için de buraya eklenir.
+        # Address -> KVClient. Connections are opened lazily and reused.
+        # If a redirect points to a port that is not in the list, it is added here too.
         self._clients = {}
 
     def describe(self):
-        """Kullanıcıya gösterilecek kısa ad: 'N sunucu (host:port, ...)'."""
-        return f"{len(self._addresses)} sunucu ({self._format_addresses(self._addresses)})"
+        """Short name shown to the user: 'N servers (host:port, ...)'."""
+        return f"{len(self._addresses)} servers ({self._format_addresses(self._addresses)})"
 
     def connect(self):
-        """En az bir sunucuya bağlanılabildiğini doğrular (shell açılışındaki erken kontrol)."""
+        """Checks that at least one server can be reached (early check when the shell starts)."""
         for addr in self._addresses:
             try:
                 self._client_for(addr).connect()
                 return
             except KVError:
                 continue
-        raise KVError("Hiçbir sunucuya ulaşılamıyor: " + self._format_addresses(self._addresses))
+        raise KVError("No server can be reached: " + self._format_addresses(self._addresses))
 
     def send_command(self, line):
-        """Komutu yönlendirir ve cevap satırını döndürür; ulaşılamazsa KVError fırlatır."""
+        """Routes the command and returns the answer line; raises KVError if nothing is reachable."""
         if self._is_write(line):
             response, answered_by = self._send_to_primary(line), self._primary_addr
         else:
             response, answered_by = self._send_to_first_reachable(line)
 
-        # Cevap "ERR NOT_PRIMARY <port>" ise tam BİR kez o porta yönlendir.
-        # Döngü yok: ikinci cevap yine NOT_PRIMARY ise olduğu gibi döndürülür. İki sunucu
-        # birbirini gösterirse (yanlış yapılandırma) sonsuz gidip gelme olmaz.
+        # If the answer is "ERR NOT_PRIMARY <port>", redirect to that port exactly ONCE.
+        # No loop: if the second answer is NOT_PRIMARY again, it is returned as it is. If two servers
+        # point at each other (wrong configuration), there is no endless back and forth.
         port = parse_not_primary(response)
         if port is not None:
             redirect_addr = (answered_by[0], port)
@@ -205,12 +203,12 @@ class ClusterClient:
     def __exit__(self, *exc):
         self.close()
 
-    # --- iç yardımcılar --------------------------------------------------------
+    # --- internal helpers -------------------------------------------------------
 
     @staticmethod
     def _is_write(line):
-        """Satır bir SET mi? Yalnızca ilk kelimeye bakar; sunucudaki ayrıştırmayla aynı kural
-        (boşlukta böl, büyük/küçük harf fark etmez), ama key/value doğrulaması yapılmaz."""
+        """Is the line a SET? Looks only at the first word; same rule as the parsing on the server
+        (split at the space, case-insensitive), but no key/value validation."""
         return line.split(" ", 1)[0].upper() == CMD_SET
 
     @staticmethod
@@ -230,16 +228,16 @@ class ClusterClient:
             return self._ask(self._primary_addr, line)
         except KVError as e:
             host, port = self._primary_addr
-            raise KVError(f"Primary'ye ulaşılamıyor ({host}:{port}); yazma yapılamıyor: {e}") from e
+            raise KVError(f"Primary not reachable ({host}:{port}); writing is not possible: {e}") from e
 
     def _send_to_first_reachable(self, line):
-        """Sırayla dener; ilk cevap veren sunucunun (cevap, adres) çiftini döndürür."""
+        """Tries the servers in order; returns the (answer, address) pair of the first one that answers."""
         for addr in self._addresses:
             try:
                 return self._ask(addr, line), addr
             except KVError:
-                continue                  # bu sunucu cevap vermedi: sıradakine geç
-        raise KVError("Hiçbir sunucuya ulaşılamıyor: " + self._format_addresses(self._addresses))
+                continue                  # this server did not answer: go on to the next one
+        raise KVError("No server can be reached: " + self._format_addresses(self._addresses))
 
 
 class KVRoutingError(KVError):
@@ -300,9 +298,9 @@ class ShardedClient:
         self._last_server = None                          # node id that gave the last answer
 
     def describe(self):
-        """Short name for the user: 'N sunucu, ring, 2 kopya (host:port, ...)'."""
-        copies = f", {self._replicas} kopya" if self._replicas > 1 else ""
-        return f"{len(self._addresses)} sunucu, {self._placement}{copies} ({', '.join(self._addresses)})"
+        """Short name for the user: 'N servers, ring, 2 copies (host:port, ...)'."""
+        copies = f", {self._replicas} copies" if self._replicas > 1 else ""
+        return f"{len(self._addresses)} servers, {self._placement}{copies} ({', '.join(self._addresses)})"
 
     def connect(self):
         """Check that at least one server is reachable (the early check when the shell opens)."""
@@ -312,7 +310,7 @@ class ShardedClient:
                 return
             except KVError:
                 continue
-        raise KVError("Hiçbir sunucuya ulaşılamıyor: " + ", ".join(self._addresses))
+        raise KVError("No server can be reached: " + ", ".join(self._addresses))
 
     def send_command(self, line):
         """Route the command and return the answer line; raise KVError if it cannot be done."""
@@ -353,11 +351,11 @@ class ShardedClient:
     def leaders(self):
         """Level 5: {"127.0.0.1:5000": (term, leader_port | None) | None, ...} in config order.
 
-        Her sunucuya LEADER sorulur. Değer:
-          (term, port)   bu sunucuya göre term'in leader'ı port
-          (term, None)   bu sunucu leader bilmiyor (seçim sürüyor ya da henüz hiç olmadı: "LEADER NONE")
-          None           sunucuya ulaşılamadı ya da cevap LEADER biçiminde değil (ör. Level 4
-                         sunucusunun "ERR UNKNOWN"u)
+        Every server is asked LEADER. Value:
+          (term, port)   according to this server, port is the leader of term
+          (term, None)   this server knows no leader (election running or none yet: "LEADER NONE")
+          None           server not reachable, or the answer is not in LEADER format (e.g. the
+                         "ERR UNKNOWN" of a Level 4 server)
         """
         result = {}
         for nid, addr in self._addresses.items():
@@ -398,7 +396,7 @@ class ShardedClient:
     def _ask(self, addr, line):
         return self._client_for(addr).send_command(line)
 
-    def _send_to_owner(self, owner, line, unreachable_note=" (failover yok)"):
+    def _send_to_owner(self, owner, line, unreachable_note=" (no failover)"):
         """Ask ONE copy holder, following ERR WRONG_NODE once. Returns (answer, address that answered).
 
         Raises KVError if the holder (or the redirect target) cannot be reached, and KVRoutingError
@@ -410,7 +408,7 @@ class ShardedClient:
         try:
             response = self._ask(owner, line)
         except KVError as e:
-            raise KVError(f"Key'in sahibi {node_id(*owner)} sunucusuna ulaşılamıyor"
+            raise KVError(f"Cannot reach {node_id(*owner)}, the owner of the key"
                           f"{unreachable_note}: {e}") from e
 
         port = parse_wrong_node(response)
@@ -422,13 +420,13 @@ class ShardedClient:
         try:
             response = self._ask(redirect, line)
         except KVError as e:
-            raise KVError(f"{node_id(*owner)} key'in {node_id(*redirect)} sunucusunda "
-                          f"olduğunu söyledi ama oraya ulaşılamıyor: {e}") from e
+            raise KVError(f"{node_id(*owner)} said the key is on {node_id(*redirect)} "
+                          f"said it is, but it cannot be reached: {e}") from e
         if parse_wrong_node(response) is not None:
             # It also means the servers and this client use DIFFERENT configs (a different ring).
-            raise KVRoutingError(f"Sunucular key'in sahibi konusunda anlaşamıyor ({node_id(*owner)} ve "
-                                 f"{node_id(*redirect)} birbirini gösteriyor): yapılandırma dosyaları "
-                                 f"farklı olabilir")
+            raise KVRoutingError(f"The servers disagree about the owner of the key ({node_id(*owner)} and "
+                                 f"{node_id(*redirect)} point at each other): the configuration files "
+                                 f"may differ")
         return response, redirect
 
     def _send_with_failover(self, holders, line):
@@ -451,10 +449,10 @@ class ShardedClient:
                 failures.append(str(e))
                 continue
             if response == ERR_SYNCING:
-                failures.append(f"{node_id(*answered_by)} toparlanıyor ({ERR_SYNCING})")
+                failures.append(f"{node_id(*answered_by)} is recovering ({ERR_SYNCING})")
                 continue
             return response, answered_by
-        raise KVError(f"Key'in hiçbir kopyası cevap vermedi ({len(holders)} kopya denendi): "
+        raise KVError(f"No copy of the key answered ({len(holders)} copies tried): "
                       + " | ".join(failures))
 
     @staticmethod
@@ -466,11 +464,11 @@ class ShardedClient:
         return None
 
     def _agreed_leader(self):
-        """Tek satırlık LEADER cevabı: en BÜYÜK term'i bildiren sunucunun gördüğü (summarize_leaders).
-        Hiçbir sunucudan LEADER cevabı gelmezse KVError (STATS'taki gibi: tahmin etmek yerine hata)."""
+        """One-line LEADER answer: the one seen by the server reporting the HIGHEST term (summarize_leaders).
+        If no server gives a LEADER answer: KVError (as for STATS: an error instead of a guess)."""
         summary = summarize_leaders(self.leaders())
         if summary is None:
-            raise KVError("LEADER: hiçbir sunucudan cevap alınamadı (sunucular kapalı ya da self_healing kapalı)")
+            raise KVError("LEADER: no answer from any server (servers down or self_healing off)")
         return format_leader(*summary)
 
     def _total_stats(self):
@@ -478,7 +476,7 @@ class ShardedClient:
         missing = [nid for nid, count in counts.items() if count is None]
         if missing:
             # A total that silently skips a server would look like data was lost.
-            raise KVError("STATS eksik, şu sunuculardan sayı alınamadı: " + ", ".join(missing))
+            raise KVError("STATS incomplete, no count from these servers: " + ", ".join(missing))
         return format_stats(sum(counts.values()))
 
 
@@ -488,21 +486,21 @@ def format_stats_report(counts):
     missing = len(counts) - len(known)
     total = f"STATS {sum(known)}"
     if missing:
-        total += f" (EKSİK: {missing} sunucuya ulaşılamadı)"
+        total += f" (INCOMPLETE: {missing} servers not reachable)"
     lines = [total]
     for nid, count in counts.items():
-        lines.append(f"  {nid}: {'ulaşılamıyor' if count is None else count}")
+        lines.append(f"  {nid}: {'not reachable' if count is None else count}")
     return "\n".join(lines)
 
 
 def summarize_leaders(leaders):
-    """leaders(): sözlüğünden tek bir (term, leader_port | None); hiç cevap yoksa None.
+    """leaders() dict -> one (term, leader_port | None); None if there is no answer at all.
 
-    Kural: en BÜYÜK term'i bildiren sunucuların gördüğü. Neden: bir leader düştükten hemen sonra
-    bazı sunucular birkaç yüz ms boyunca eski leader'ı (eski term'le) söylemeye devam eder. Raft'ta
-    daha büyük term her zaman daha yeni bilgidir; aynı term'de iki farklı leader olamaz (seçim
-    güvenliği), bu yüzden o term'in leader'ı tektir. O term'i bilenlerden biri leader söylüyorsa o,
-    hiçbiri söylemiyorsa None (seçim sürüyor).
+    Rule: what the servers reporting the HIGHEST term see. Why: right after a leader fails, some
+    servers keep naming the old leader (with the old term) for a few hundred ms. In Raft a higher
+    term is always newer information; there cannot be two different leaders in the same term
+    (election safety), so the leader of that term is unique. If one of the servers that know that
+    term names a leader, that is it; if none does, None (election running).
     """
     answers = [a for a in leaders.values() if a is not None]
     if not answers:
@@ -513,14 +511,14 @@ def summarize_leaders(leaders):
 
 
 def format_leader_report(leaders):
-    """LEADER için kabuk metni: önce özet satırı (summarize_leaders), sonra sunucu başına bir satır."""
+    """Shell text for LEADER: first the summary line (summarize_leaders), then one line per server."""
     summary = summarize_leaders(leaders)
-    lines = [format_leader(*summary) if summary else "LEADER ? (hiçbir sunucudan cevap yok)"]
+    lines = [format_leader(*summary) if summary else "LEADER ? (no answer from any server)"]
     for nid, answer in leaders.items():
         if answer is None:
-            text = "ulaşılamıyor / LEADER bilmiyor"
+            text = "not reachable / knows no LEADER"
         elif answer[1] is None:
-            text = f"term {answer[0]}, leader yok (seçim sürüyor)"
+            text = f"term {answer[0]}, no leader (election running)"
         else:
             text = f"term {answer[0]}, leader {answer[1]}"
         lines.append(f"  {nid}: {text}")
@@ -528,34 +526,34 @@ def format_leader_report(leaders):
 
 
 def _is_leader_command(client, line):
-    """LEADER, sharding client'ında sunucu başına raporla gösterilir (tek komut ve kabuk)."""
+    """LEADER is shown with a per-server report in the sharding client (single command and shell)."""
     return line.strip().upper() == CMD_LEADER and hasattr(client, "leaders")
 
 
 def run_once(client, line):
-    """Tek komut modu. Çıkış kodu: 0 başarılı, 1 sunucu ERR döndü, 2 bağlantı hatası."""
+    """Single command mode. Exit code: 0 success, 1 the server returned ERR, 2 connection error."""
     if _is_leader_command(client, line):
-        # Level 5: tek satır yerine sunucu başına rapor (demo ve hata ayıklama için daha faydalı)
+        # Level 5: a per-server report instead of one line (more useful for the demo and debugging)
         leaders = client.leaders()
         print(format_leader_report(leaders))
         return 0 if summarize_leaders(leaders) else 2
     try:
         response = client.send_command(line)
     except KVError as e:
-        print(f"Hata: {e}", file=sys.stderr)
+        print(f"Error: {e}", file=sys.stderr)
         return 2
     print(response)
     return 1 if response.startswith("ERR") else 0
 
 
 def run_shell(client):
-    """Etkileşimli mod: 'exit' ya da 'quit' ile çıkılır."""
-    print(f"{client.describe()} sunucusuna bağlanılıyor. Komutlar: SET <key> <value>, GET <key>, STATS, "
+    """Interactive mode: leave with 'exit' or 'quit'."""
+    print(f"Connecting to {client.describe()}. Commands: SET <key> <value>, GET <key>, STATS, "
           f"LEADER (Level 5), exit")
     try:
         client.connect()
     except KVError as e:
-        print(f"Hata: {e}", file=sys.stderr)
+        print(f"Error: {e}", file=sys.stderr)
         return 2
 
     while True:
@@ -567,19 +565,19 @@ def run_shell(client):
 
         if line.strip().lower() in ("exit", "quit"):
             break
-        if not line.strip():                    # boş satırı göndermeye gerek yok
+        if not line.strip():                    # no need to send an empty line
             continue
 
         try:
             if line.strip().upper() == CMD_STATS and hasattr(client, "stats_per_server"):
                 print(format_stats_report(client.stats_per_server()))   # sharded: total + per server
             elif _is_leader_command(client, line):
-                print(format_leader_report(client.leaders()))           # Level 5: özet + sunucu başına
+                print(format_leader_report(client.leaders()))           # Level 5: summary + per server
             else:
                 print(client.send_command(line))
         except KVError as e:
-            # Bağlantı kapandı; bir sonraki komutta yeniden bağlanmayı deneyecek
-            print(f"Hata: {e}", file=sys.stderr)
+            # Connection closed; it will try to reconnect with the next command
+            print(f"Error: {e}", file=sys.stderr)
     return 0
 
 
@@ -598,38 +596,38 @@ def build_client(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Key-Value-Store client'ı")
-    parser.add_argument("--host", default="127.0.0.1", help="sunucu adresi (varsayılan: 127.0.0.1)")
-    parser.add_argument("--port", type=int, help="sunucu portu (tek sunucu modu)")
-    parser.add_argument("--servers", help="servers.json yolu (Level 2 küme modu; --port ile birlikte kullanılmaz)")
-    parser.add_argument("--cluster", help="servers_level3/4/5.json yolu (sharding; kopya sayısı "
-                                          "dosyadaki \"replicas\"; --port ve --servers ile birlikte kullanılmaz)")
+    parser = argparse.ArgumentParser(description="Client for the key-value store")
+    parser.add_argument("--host", default="127.0.0.1", help="server address (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, help="server port (single server mode)")
+    parser.add_argument("--servers", help="path to servers.json (Level 2 cluster mode; not together with --port)")
+    parser.add_argument("--cluster", help="path to servers_level3/4/5.json (sharding; the number of copies is "
+                                          "\"replicas\" in the file; not together with --port or --servers)")
     parser.add_argument("--placement", choices=VALID_PLACEMENTS,
-                        help="dosyadaki yerleştirmeyi geçersiz kıl (yalnızca --cluster ile)")
+                        help="override the placement in the file (only with --cluster)")
     parser.add_argument("command", nargs=argparse.REMAINDER,
-                        help="tek komut, ör. SET k1 merhaba; verilmezse shell açılır")
+                        help="a single command, e.g. SET k1 hello; without one the shell opens")
     args = parser.parse_args()
 
-    # Tam olarak biri gerekli: --port (Level 1), --servers (Level 2) ya da --cluster (Level 3)
+    # Exactly one is required: --port (Level 1), --servers (Level 2) or --cluster (Level 3)
     chosen = [name for name, given in (("--port", args.port is not None),
                                        ("--servers", bool(args.servers)),
                                        ("--cluster", bool(args.cluster))) if given]
     if len(chosen) > 1:
-        parser.error(" ve ".join(chosen) + " birlikte kullanılamaz")
+        parser.error(" and ".join(chosen) + " cannot be used together")
     if not chosen:
-        parser.error("--port, --servers ya da --cluster gerekli")
+        parser.error("--port, --servers or --cluster is required")
     if args.placement and not args.cluster:
-        parser.error("--placement yalnızca --cluster ile kullanılabilir")
+        parser.error("--placement can only be used with --cluster")
 
     try:
         client = build_client(args)
     except ConfigError as e:
-        print(f"Hata: {e}", file=sys.stderr)           # traceback değil, anlaşılır mesaj
+        print(f"Error: {e}", file=sys.stderr)           # a clear message, not a traceback
         raise SystemExit(2)
 
     with client:
         if args.command:
-            # Value birden fazla argüman olarak gelir; tek boşlukla birleştirilir
+            # The value arrives as several arguments; they are joined with single spaces
             code = run_once(client, " ".join(args.command))
         else:
             code = run_shell(client)

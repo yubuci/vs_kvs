@@ -1,25 +1,25 @@
 """
-SYNC: geride kalan ya da yeniden başlayan bir backup'ın primary'den tüm depoyu çekmesi.
+SYNC: a backup that fell behind or restarted pulls the whole store from the primary.
 
-İki taraf:
-    serve_sync()          primary tarafı; server.py, client'tan "SYNC <port>" gelince çağırır
-    pull_sync()           backup tarafı; server.py, backup açılırken bir kez çağırır
-    recover_from_peers()  Level 4: yeniden başlayan sunucu, diğer BÜTÜN sunuculardan çeker
+Two sides:
+    serve_sync()          primary side; server.py calls it when "SYNC <port>" arrives
+    pull_sync()           backup side; server.py calls it once when the backup starts
+    recover_from_peers()  Level 4: a restarting server pulls from ALL other servers
 
-Level 4'te (docs/level4_gorevler.md, 3.8) primary yoktur: her key'in iki sahibi vardır ve
-yeniden başlayan bir sunucunun key'leri iki farklı sunucuya dağılmıştır. Bu yüzden her
-sunucu SYNC'e cevap verir, ama yalnızca isteyen sunucunun sahibi olduğu key'leri gönderir
-(serve_sync'in want parametresi). Böylece isteyen sunucu başkalarının key'leriyle dolmaz.
+In Level 4 (Level 4 plan, 3.8) there is no primary: every key has two owners and the keys of a
+restarting server are spread over two different servers. So every server answers SYNC, but only
+sends the keys the requesting server owns (the want parameter of serve_sync). This way the
+requesting server does not fill up with other servers' keys.
 
-Mesaj akışı (docs/protokol.md, bölüm 5):
+Message flow (docs/protokol.md, section 5):
     backup  -> primary : SYNC 5001
-    primary -> backup  : ENTRY <seq> <key> <value>   (her kayıt için bir satır)
+    primary -> backup  : ENTRY <seq> <key> <value>   (one line per record)
                          ...
                          END
 
-Neden seq ile birlikte gönderiliyor: backup her kaydı store.apply_replicated() ile
-uygular ve bu fonksiyon yalnızca daha yeni bir seq'i yazar. Böylece SYNC sırasında
-aynı key için REPL ile gelmiş daha yeni bir değer, eski anlık görüntü tarafından ezilmez.
+Why the seq is sent along: the backup applies every record with store.apply_replicated(), and
+that function only writes a newer seq. So a newer value for the same key that arrived with REPL
+during the SYNC is not overwritten by the older snapshot.
 """
 
 import logging
@@ -33,94 +33,94 @@ from common.protocol import (
 
 log = logging.getLogger("sync")
 
-PULL_TIMEOUT = 5.0   # saniye; bağlanma ve her satırı bekleme süresi (256 kayıt için bol bol yeter)
+PULL_TIMEOUT = 5.0   # seconds; timeout for connecting and for every line (plenty for 256 records)
 
 
 # ---------------------------------------------------------------------------
-# Primary tarafı
+# Primary side
 # ---------------------------------------------------------------------------
 
 def serve_sync(conn, store, replicator, backup_host, backup_port, want=None):
-    """Bir backup'a deponun tamamını (ya da want'ın seçtiği kısmını) gönderir.
-    Gönderilen kayıt sayısını döndürür.
+    """Sends the whole store (or the part selected by want) to a backup.
+    Returns the number of records sent.
 
-    conn         backup'ın bağlantısı (handle_client'taki soket)
-    store        primary'nin Store'u
-    replicator   primary'nin Replicator'ı; rolsüz sunucuda None olabilir
-    backup_host  backup'ın adresi (bağlantının geldiği adres, ör. "127.0.0.1")
-    backup_port  backup'ın DİNLEDİĞİ port (SYNC satırındaki sayı; bağlantının kaynak portu değil)
-    want         Level 4: key -> bool. Yalnızca True dönen key'ler gönderilir
-                 (isteyen sunucu o key'in sahiplerinden biri mi?). None: hepsi (Level 2).
+    conn         the backup's connection (the socket in handle_client)
+    store        the primary's Store
+    replicator   the primary's Replicator; can be None on a server without a role
+    backup_host  the backup's address (where the connection came from, e.g. "127.0.0.1")
+    backup_port  the port the backup LISTENS on (the number in the SYNC line; not the source port of the connection)
+    want         Level 4: key -> bool. Only keys for which it returns True are sent
+                 (is the requesting server one of the owners of that key?). None: all (Level 2).
 
-    SIRA ÖNEMLİ:
-      1) mark_alive  -> bu andan sonraki her SET backup'a REPL ile de gider
-      2) snapshot    -> bu andan önceki her SET anlık görüntüde vardır
-    Böylece hiçbir SET ikisinin arasından kaçamaz. Ters sırada yapılsaydı, snapshot ile
-    mark_alive arasındaki SET'ler ne görüntüde olurdu ne de REPL ile giderdi.
-    Bu sırayla bazı kayıtlar iki kez gelebilir (hem görüntüde hem REPL'de);
-    apply_replicated aynı seq'i ikinci kez uygulamadığı için zararsızdır.
+    THE ORDER MATTERS:
+      1) mark_alive  -> every SET from now on also goes to the backup with REPL
+      2) snapshot    -> every SET before this moment is in the snapshot
+    So no SET can slip through between the two. In the opposite order, SETs between snapshot
+    and mark_alive would be neither in the snapshot nor sent with REPL.
+    With this order some records may arrive twice (both in the snapshot and with REPL);
+    this is harmless because apply_replicated does not apply the same seq a second time.
 
-    Ağ hataları (backup bağlantıyı kopardı) yukarı iletilir; handle_client onları
-    zaten yakalayıp bağlantıyı kapatıyor.
+    Network errors (the backup broke the connection) are passed up; handle_client already
+    catches them and closes the connection.
     """
     if replicator is not None:
         replicator.mark_alive(backup_host, backup_port)
-        # mark_alive tanımadığı bir backup'ı sessizce yok sayar. O durumda backup hiç
-        # REPL almaz ve fark edilmeden geride kalır; en azından logda görünsün.
+        # mark_alive silently ignores a backup it does not know. The backup then never gets
+        # a REPL and falls behind unnoticed; at least make it visible in the log.
         if (backup_host, backup_port) not in replicator.status():
-            log.warning("SYNC: %s:%s --peers listesinde yok; REPL almayacak "
-                        "(adres yazımı farklı olabilir, ör. localhost / 127.0.0.1)",
+            log.warning("SYNC: %s:%s is not in the --peers list; it will not get REPL "
+                        "(the address may be written differently, e.g. localhost / 127.0.0.1)",
                         backup_host, backup_port)
 
-    entries = store.snapshot()            # kopya: kilit tutulmadan gezilebilir
+    entries = store.snapshot()            # a copy: can be iterated without holding the lock
     if want is not None:
-        # Süzgeç snapshot'tan SONRA: sıra kuralı (önce mark_alive, sonra snapshot) değişmez
+        # The filter comes AFTER the snapshot: the order rule (mark_alive first, then snapshot) is unchanged
         entries = [(seq, key, value) for seq, key, value in entries if want(key)]
 
-    # Bütün satırlar tek seferde gönderilir: 256 kayıt × en fazla ~4 KB ≈ 1 MB.
-    # Satır satır sendall da olurdu; tek parça daha az sistem çağrısı demek.
+    # All lines are sent at once: 256 records x at most ~4 KB = ~1 MB.
+    # sendall line by line would work too; one piece means fewer system calls.
     payload = b"".join(encode_line(format_entry(seq, key, value)) for seq, key, value in entries)
     payload += encode_line(RESP_END)
     conn.sendall(payload)
 
-    log.info("SYNC: %s kayıt gönderildi -> %s:%s", len(entries), backup_host, backup_port)
+    log.info("SYNC: %s records sent -> %s:%s", len(entries), backup_host, backup_port)
     return len(entries)
 
 
 # ---------------------------------------------------------------------------
-# Backup tarafı
+# Backup side
 # ---------------------------------------------------------------------------
 
 def pull_sync(primary_host, primary_port, my_port, store, timeout=PULL_TIMEOUT):
-    """Primary'den deponun tamamını çeker ve store'a uygular. Alınan kayıt sayısını döndürür.
+    """Pulls the whole store from the primary and applies it to store. Returns the number of records received.
 
-    my_port  bu backup'ın dinlediği port; primary onu bu portla tanıyıp yeniden "canlı" yapar
+    my_port  the port this backup listens on; the primary recognizes it by this port and marks it "alive" again
 
-    İstisna fırlatmaz: primary'ye ulaşılamazsa, bağlantı yarıda koparsa ya da beklenmeyen
-    bir cevap gelirse uyarı loglar ve o ana kadar uygulanan kayıt sayısını döndürür.
-    Backup böyle bir durumda da açılmaya devam etmeli (server.py'deki sync_from_primary).
+    Never raises: if the primary cannot be reached, the connection breaks halfway or an unexpected
+    answer comes, it logs a warning and returns the number of records applied so far.
+    The backup must keep starting in that case too (sync_from_primary in server.py).
 
-    Kayıtlar geldikçe uygulanır (hepsi beklenmez). Bağlantı yarıda koparsa uygulanmış
-    kayıtlar kalır; bu güvenlidir, çünkü her biri primary'deki gerçek bir yazmadır ve
-    bir sonraki SYNC eksikleri tamamlar.
+    Records are applied as they arrive (not all awaited). If the connection breaks halfway, the
+    applied records stay; this is safe because each one is a real write on the primary, and the
+    next SYNC fills in what is missing.
     """
     applied = _pull(primary_host, primary_port, my_port, store, timeout)
     return 0 if applied is None else applied
 
 
 def _pull(primary_host, primary_port, my_port, store, timeout):
-    """pull_sync'in asıl işi. Tek fark: karşıya hiç bağlanılamazsa 0 değil None döndürür.
+    """The actual work of pull_sync. One difference: returns None instead of 0 if the other side cannot be reached at all.
 
-    recover_from_peers "o eş kapalıydı" ile "o eşte bana ait key yoktu" durumlarını
-    ayırabilsin diye (ikisinde de 0 kayıt gelir ama anlamları farklı).
+    So that recover_from_peers can tell "that peer was down" from "that peer had no keys of mine"
+    (0 records arrive in both cases, but they mean different things).
     """
-    applied = 0       # depoya yazılan ya da daha yeni olduğu için atlanan geçerli kayıt
-    skipped = 0       # bozuk satır ya da ERR FULL yüzünden uygulanamayan kayıt
+    applied = 0       # a valid record that was written to the store or skipped because it is newer
+    skipped = 0       # a record that could not be applied because of a broken line or ERR FULL
 
     try:
         sock = socket.create_connection((primary_host, primary_port), timeout=timeout)
     except OSError as e:
-        log.warning("SYNC: %s:%s'e ulaşılamadı (%s)", primary_host, primary_port, e)
+        log.warning("SYNC: %s:%s not reachable (%s)", primary_host, primary_port, e)
         return None
 
     try:
@@ -130,65 +130,65 @@ def _pull(primary_host, primary_port, my_port, store, timeout):
         while True:
             line = read_line(reader)
             if line is None:
-                log.warning("SYNC: primary END göndermeden bağlantıyı kapattı (%s kayıt alındı)", applied)
+                log.warning("SYNC: the primary closed the connection without sending END (%s records received)", applied)
                 break
             if line == RESP_END:
-                break                                   # normal bitiş
+                break                                   # normal end
             if line.startswith("ERR"):
-                # Ör. "ERR UNKNOWN": karşıdaki sunucu SYNC'i tanımıyor ya da primary değil
-                log.warning("SYNC: primary hata döndürdü: %r", line)
+                # E.g. "ERR UNKNOWN": the other server does not know SYNC or is not the primary
+                log.warning("SYNC: the primary returned an error: %r", line)
                 break
 
-            # DİKKAT: parse_entry hem "END" hem bozuk satır için None döndürür;
-            # END yukarıda ayrıldığı için burada None yalnızca "bozuk satır" demek.
+            # CAUTION: parse_entry returns None both for "END" and for a broken line;
+            # END was handled above, so None here only means "broken line".
             entry = parse_entry(line)
             if entry is None:
-                log.warning("SYNC: bozuk satır atlandı: %r", line[:80])
+                log.warning("SYNC: broken line skipped: %r", line[:80])
                 skipped += 1
                 continue
 
             seq, key, value = entry
             err = store.apply_replicated(key, value, seq)
             if err:
-                # Yalnızca ERR FULL olabilir: backup'ta primary'de olmayan key'ler var
-                log.warning("SYNC: %s uygulanamadı (%s)", key, err)
+                # Only ERR FULL is possible: the backup has keys the primary does not have
+                log.warning("SYNC: %s could not be applied (%s)", key, err)
                 skipped += 1
                 continue
             applied += 1
 
     except socket.timeout:
-        log.warning("SYNC: primary %g sn içinde cevap vermedi (%s kayıt alındı)", timeout, applied)
+        log.warning("SYNC: the primary did not answer within %g s (%s records received)", timeout, applied)
     except (OSError, LineTooLongError, UnicodeDecodeError) as e:
-        log.warning("SYNC: bağlantı hatası (%s); %s kayıt alındı", e, applied)
+        log.warning("SYNC: connection error (%s); %s records received", e, applied)
     finally:
         sock.close()
 
     if skipped:
-        log.warning("SYNC: %s kayıt uygulanamadı", skipped)
+        log.warning("SYNC: %s records could not be applied", skipped)
     return applied
 
 
 # ---------------------------------------------------------------------------
-# Level 4: birden çok kaynaktan toparlanma
+# Level 4: recovery from several sources
 # ---------------------------------------------------------------------------
 
 def recover_from_peers(peers, my_port, store, timeout=PULL_TIMEOUT):
-    """Yeniden başlayan bir sunucu, diğer bütün sunuculardan kendi key'lerini çeker.
+    """A restarting server pulls its own keys from all other servers.
 
-    peers    (host, port) listesi: kendisi HARİÇ kümedeki bütün sunucular
-    my_port  bu sunucunun dinlediği port (her eş, SYNC satırındaki bu portla
-             isteyenin hangi key'lerin sahibi olduğunu hesaplar)
+    peers    list of (host, port): all servers in the cluster EXCEPT itself
+    my_port  the port this server listens on (with this port from the SYNC line, every peer
+             computes which keys the requesting server owns)
 
-    Dönüş: {(host, port): alınan kayıt sayısı, ya da None (o eşe ulaşılamadı)}
+    Returns: {(host, port): number of records received, or None (that peer was not reachable)}
 
-    İstisna fırlatmaz. Ulaşılamayan eş atlanır: o anda kapalı olabilir, ve N = 2 ile
-    tek bir arızada her key'in diğer kopyası başka bir eştedir.
+    Never raises. An unreachable peer is skipped: it may be down at that moment, and with N = 2
+    the other copy of every key is on another peer after a single failure.
 
-    Eşler PARALEL sorulur: Windows'ta kapalı bir porta bağlanmak ~2 sn sürüyor; sırayla
-    sorulsaydı her kapalı eş toparlanmayı (ve ERR SYNCING süresini) o kadar uzatırdı.
-    Store thread-safe olduğu için iki eşten aynı anda gelen kayıtlar sorun değil; aynı
-    key iki eşten gelirse apply_replicated daha büyük seq'i tutar (Lamport saati sayesinde
-    bu, gerçekten daha yeni olan yazmadır).
+    The peers are asked IN PARALLEL: on Windows connecting to a closed port takes ~2 s; asked one
+    after another, every dead peer would make the recovery (and the ERR SYNCING time) that much longer.
+    The Store is thread-safe, so records arriving from two peers at once are no problem; if the same
+    key comes from two peers, apply_replicated keeps the larger seq (thanks to the Lamport clock this
+    is the write that is really newer).
     """
     results = {}
     lock = threading.Lock()
@@ -196,8 +196,8 @@ def recover_from_peers(peers, my_port, store, timeout=PULL_TIMEOUT):
     def worker(host, port):
         try:
             count = _pull(host, port, my_port, store, timeout)
-        except Exception:                 # _pull fırlatmamalı; yine de toparlanma tek eş yüzünden durmasın
-            log.exception("SYNC: %s:%s ile beklenmeyen hata", host, port)
+        except Exception:                 # _pull should not raise; still, recovery must not stop because of a single peer
+            log.exception("SYNC: unexpected error with %s:%s", host, port)
             count = None
         with lock:
             results[(host, port)] = count
@@ -210,5 +210,5 @@ def recover_from_peers(peers, my_port, store, timeout=PULL_TIMEOUT):
 
     reached = sum(1 for c in results.values() if c is not None)
     total = sum(c for c in results.values() if c is not None)
-    log.info("toparlanma: %s/%s eşe ulaşıldı, %s kayıt alındı", reached, len(peers), total)
+    log.info("recovery: %s/%s peers reached, %s records received", reached, len(peers), total)
     return results

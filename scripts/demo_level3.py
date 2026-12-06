@@ -132,7 +132,7 @@ def main():
         config["vnodes"] = args.vnodes or config["vnodes"]
         run_demo(config, args.keys)
     except (ConfigError, ClusterError, KVError) as e:
-        print(f"Hata: {e}", file=sys.stderr)
+        print(f"Error: {e}", file=sys.stderr)
         raise SystemExit(1)
     except KeyboardInterrupt:
         raise SystemExit(130)

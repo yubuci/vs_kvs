@@ -1,12 +1,11 @@
-"""Level 2 entegrasyon testleri: gerçek 3 sunucu (1 primary, 2 backup), ayrı süreçler.
+"""Level 2 integration tests: 3 real servers (1 primary, 2 backups), separate processes.
 
-Birim testlerinden farkı: burada hiçbir şey taklit edilmez. Sunucular
-scripts/start_cluster.py ile gerçekten başlatılır, kapatılır ve yeniden açılır;
-client'lar gerçek TCP bağlantılarıyla konuşur.
+The difference from the unit tests: nothing is faked here. The servers are really started,
+stopped and restarted with scripts/start_cluster.py; the clients talk over real TCP connections.
 
-Her test kendi boş portlarını kullanır (açık bir kümeyle çakışmaz).
+Every test uses its own free ports (no clash with a running cluster).
 
-Çalıştırma (depo kökünden; yaklaşık 15-30 sn sürer):
+Run (from the repository root; takes about 15-30 s):
     python -m unittest tests.test_cluster -v
 """
 
@@ -21,11 +20,11 @@ from common.protocol import RESP_OK, format_not_primary
 from scripts.start_cluster import REPO_ROOT, build_command, start_cluster, stop_cluster, wait_ready
 
 HOST = "127.0.0.1"
-CONVERGE_TIMEOUT = 5.0   # saniye; backup'ların primary'ye yetişmesi için en fazla bekleme
+CONVERGE_TIMEOUT = 5.0   # seconds; maximum wait for the backups to catch up with the primary
 
 
 def free_ports(n):
-    """İşletim sisteminden n tane boş port alır."""
+    """Gets n free ports from the operating system."""
     socks, ports = [], []
     for _ in range(n):
         s = socket.socket()
@@ -38,19 +37,19 @@ def free_ports(n):
 
 
 def ask(port, line, timeout=3.0):
-    """Tek bir sunucuya tek bir komut gönderir."""
+    """Sends a single command to a single server."""
     with KVClient(HOST, port, timeout=timeout) as c:
         return c.send_command(line)
 
 
 def contents(port, keys):
-    """Sunucudaki verilen key'lerin değerleri: {key: cevap satırı}. Tek bağlantı kullanır."""
+    """Values of the given keys on the server: {key: answer line}. Uses a single connection."""
     with KVClient(HOST, port) as c:
         return {k: c.send_command(f"GET {k}") for k in keys}
 
 
 def wait_until(condition, timeout=CONVERGE_TIMEOUT, step=0.1):
-    """condition() True olana kadar bekler. Süre dolarsa False döner (test kendisi assert eder)."""
+    """Waits until condition() is True. Returns False on timeout (the test asserts itself)."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if condition():
@@ -60,7 +59,7 @@ def wait_until(condition, timeout=CONVERGE_TIMEOUT, step=0.1):
 
 
 class ClusterTestBase(unittest.TestCase):
-    """Her test için temiz bir küme kurar ve sonunda kapatır."""
+    """Sets up a clean cluster for every test and stops it at the end."""
 
     def setUp(self):
         p, b1, b2 = free_ports(3)
@@ -75,25 +74,25 @@ class ClusterTestBase(unittest.TestCase):
     def tearDown(self):
         stop_cluster(self.running)
 
-    # --- yardımcılar -----------------------------------------------------------
+    # --- helpers --------------------------------------------------------------
 
     def proc_of(self, port):
-        for server, proc in reversed(self.running):    # yeniden başlatılmışsa en yenisi
+        for server, proc in reversed(self.running):    # the newest one if it was restarted
             if server["port"] == port:
                 return proc
         raise KeyError(port)
 
     def kill(self, port):
-        """Sunucuyu kapatır (çökme gibi: süreç sonlandırılır, veri RAM'de olduğu için gider)."""
+        """Stops the server (like a crash: the process is terminated, the data is gone because it is in RAM)."""
         proc = self.proc_of(port)
         proc.terminate()
         proc.wait(timeout=5)
 
     def restart(self, port):
-        """Kapatılmış sunucuyu aynı rol ve parametrelerle yeniden başlatır.
+        """Restarts a stopped server with the same role and parameters.
 
-        Backup ise açılışta primary'den SYNC çeker. wait_ready yalnızca "dinliyor mu"
-        diye bakar; SYNC'in bitmesini testler wait_until ile ayrıca bekler.
+        A backup pulls SYNC from the primary at start-up. wait_ready only checks "is it
+        listening"; the tests wait for the SYNC to finish separately with wait_until.
         """
         server = next(s for s in self.servers if s["port"] == port)
         proc = subprocess.Popen(build_command(server, self.servers, True), cwd=REPO_ROOT,
@@ -102,99 +101,99 @@ class ClusterTestBase(unittest.TestCase):
         wait_ready(proc, HOST, port)
 
     def write(self, items):
-        """Primary'ye sırayla SET gönderir; hepsinin OK olduğunu doğrular."""
+        """Sends SETs to the primary one after another; checks that all are OK."""
         with KVClient(HOST, self.primary) as c:
             for key, value in items:
                 self.assertEqual(c.send_command(f"SET {key} {value}"), RESP_OK, key)
 
     def assert_same_as_primary(self, port, keys):
-        """port'taki sunucu, verilen key'lerde primary ile aynı olana kadar bekler ve doğrular."""
+        """Waits until the server on port has the same values as the primary for the given keys, and checks it."""
         expected = contents(self.primary, keys)
         same = wait_until(lambda: contents(port, keys) == expected
                           and ask(port, "STATS") == ask(self.primary, "STATS"))
         if not same:
-            # Farkı okunur biçimde göster
+            # Show the difference in a readable way
             got = contents(port, keys)
             diff = {k: (expected[k], got[k]) for k in keys if expected[k] != got[k]}
-            self.fail(f"{port} primary'ye {CONVERGE_TIMEOUT:g} sn içinde yetişmedi. "
+            self.fail(f"{port} did not catch up with the primary within {CONVERGE_TIMEOUT:g} s. "
                       f"STATS {ask(port, 'STATS')} / {ask(self.primary, 'STATS')}, "
-                      f"farklı {len(diff)} key, ör. {list(diff.items())[:3]}")
+                      f"{len(diff)} keys differ, e.g. {list(diff.items())[:3]}")
 
 
-class TestReplikasyon(ClusterTestBase):
+class TestReplication(ClusterTestBase):
 
-    def test_yazmalar_uc_sunucuya_kopyalaniyor(self):
-        items = [(f"k{i:03d}", f"değer {i} çğışöü  iki boşluk") for i in range(100)]
+    def test_writes_are_copied_to_three_servers(self):
+        items = [(f"k{i:03d}", f"value {i} çğışöü  two spaces") for i in range(100)]
         self.write(items)
         keys = [k for k, _ in items]
         for port in (self.backup1, self.backup2):
             self.assert_same_as_primary(port, keys)
         self.assertEqual(ask(self.backup1, "STATS"), "STATS 100")
 
-    def test_guncelleme_de_kopyalaniyor(self):
-        self.write([("k1", "eski"), ("k1", "yeni")])
+    def test_update_is_copied_too(self):
+        self.write([("k1", "old"), ("k1", "new")])
         self.assert_same_as_primary(self.backup1, ["k1"])
-        self.assertEqual(ask(self.backup2, "GET k1"), "VALUE yeni")
+        self.assertEqual(ask(self.backup2, "GET k1"), "VALUE new")
 
 
 class TestRoller(ClusterTestBase):
 
-    def test_backup_client_set_reddeder(self):
+    def test_backup_rejects_client_set(self):
         self.assertEqual(ask(self.backup1, "SET x y"), format_not_primary(self.primary))
-        self.assertEqual(ask(self.primary, "STATS"), "STATS 0")    # hiçbir yere yazılmadı
+        self.assertEqual(ask(self.primary, "STATS"), "STATS 0")    # not written anywhere
 
-    def test_cluster_client_backuptan_primarye_yonlenir(self):
-        # Liste bilerek backup ile başlıyor: GET oradan okunur, SET primary'ye gider
+    def test_cluster_client_redirected_from_backup_to_primary(self):
+        # The list deliberately starts with a backup: GET reads from it, SET goes to the primary
         servers = [self.servers[1], self.servers[2], self.servers[0]]
         with ClusterClient(servers) as c:
             self.assertEqual(c.send_command("SET a 1"), RESP_OK)
         self.assert_same_as_primary(self.backup1, ["a"])
 
 
-class TestArizalar(ClusterTestBase):
+class TestFailures(ClusterTestBase):
 
-    def test_primary_kapali_get_calisir_set_calismaz(self):
+    def test_primary_down_get_works_set_does_not(self):
         self.write([(f"k{i}", f"v{i}") for i in range(20)])
         self.assert_same_as_primary(self.backup1, [f"k{i}" for i in range(20)])
         self.kill(self.primary)
 
-        # OK almış hiçbir veri kaybolmadı: backup'lardan okunuyor
+        # no data that got OK was lost: it is read from the backups
         self.assertEqual(ask(self.backup1, "GET k7"), "VALUE v7")
         self.assertEqual(ask(self.backup2, "GET k19"), "VALUE v19")
 
         with ClusterClient(self.servers) as c:
-            self.assertEqual(c.send_command("GET k3"), "VALUE v3")   # primary atlanır, backup cevaplar
-            with self.assertRaises(KVError):                         # failover yok (Level 5)
-                c.send_command("SET yeni x")
+            self.assertEqual(c.send_command("GET k3"), "VALUE v3")   # the primary is skipped, a backup answers
+            with self.assertRaises(KVError):                         # no failover (Level 5)
+                c.send_command("SET new x")
 
-    def test_backup_yeniden_baslayinca_sync_ile_yetisiyor(self):
+    def test_restarted_backup_catches_up_with_sync(self):
         first = [(f"a{i}", f"v{i}") for i in range(30)]
         self.write(first)
         self.kill(self.backup1)
 
-        # Backup kapalıyken: yeni key'ler ve var olan bir key'in güncellenmesi
-        second = [(f"b{i}", f"w{i}") for i in range(50)] + [("a0", "güncel")]
+        # While the backup is down: new keys and an update of an existing key
+        second = [(f"b{i}", f"w{i}") for i in range(50)] + [("a0", "current")]
         self.write(second)
         self.restart(self.backup1)
 
         keys = sorted({k for k, _ in first + second})
         self.assert_same_as_primary(self.backup1, keys)
-        self.assertEqual(ask(self.backup1, "GET a0"), "VALUE güncel")
+        self.assertEqual(ask(self.backup1, "GET a0"), "VALUE current")
 
-        # SYNC'ten sonra REPL de yeniden geliyor (backup tekrar "alive")
-        self.write([("sonra", "x")])
-        self.assert_same_as_primary(self.backup1, keys + ["sonra"])
+        # After SYNC, REPL arrives again too (the backup is "alive" again)
+        self.write([("later", "x")])
+        self.assert_same_as_primary(self.backup1, keys + ["later"])
 
-    def test_sync_yazma_surerken_kayip_yok(self):
-        # Backup kapalıyken ve yeniden açılırken arka planda sürekli yazılır.
-        # serve_sync'teki sıra (önce mark_alive, sonra snapshot) yanlış olsaydı
-        # aradaki yazmalar backup'a hiç ulaşmazdı.
+    def test_no_loss_with_sync_during_writes(self):
+        # Writes go on continuously in the background while the backup is down and while it restarts.
+        # If the order in serve_sync (mark_alive first, then snapshot) were wrong,
+        # the writes in between would never reach the backup.
         #
-        # Her yazma BENZERSİZ bir key kullanır. İlk sürüm 150 key'i döngüyle tekrar
-        # yazıyordu: pencerede kaybolan bir yazma, aynı key birkaç ms sonra yeniden
-        # yazılınca REPL ile telafi ediliyor ve hata hiç görünmüyordu (bozuk sırayla
-        # da test geçiyordu). Benzersiz key ile kayıp sonradan kapanamaz.
-        max_keys = 220                      # 256 sınırının altında kal
+        # Every write uses a UNIQUE key. The first version wrote 150 keys over and over in a
+        # loop: a write lost in the window was made up for with REPL when the same key was written
+        # again a few ms later, so the error never showed (the test passed even with the wrong
+        # order). With unique keys a loss cannot be covered up afterwards.
+        max_keys = 220                      # stay below the 256 limit
         keys = []
         stop = threading.Event()
         errors = []
@@ -209,7 +208,7 @@ class TestArizalar(ClusterTestBase):
                         if c.send_command(f"SET {key} v{i}") != RESP_OK:
                             errors.append(key)
                         keys.append(key)
-                        time.sleep(0.01)    # ~2-3 sn boyunca yazsın, sınırı erken doldurmasın
+                        time.sleep(0.01)    # write for ~2-3 s, do not fill up the limit early
             except KVError as e:
                 errors.append(str(e))
 
@@ -219,7 +218,7 @@ class TestArizalar(ClusterTestBase):
             time.sleep(0.5)
             self.kill(self.backup1)
             time.sleep(0.5)
-            self.restart(self.backup1)       # SYNC, yazma sürerken başlar
+            self.restart(self.backup1)       # SYNC starts while writing is going on
             time.sleep(1.0)
         finally:
             stop.set()
@@ -227,15 +226,15 @@ class TestArizalar(ClusterTestBase):
 
         self.assertEqual(errors, [])
         self.assert_same_as_primary(self.backup1, keys)
-        self.assert_same_as_primary(self.backup2, keys)    # hiç kapanmayan backup da tutarlı
+        self.assert_same_as_primary(self.backup2, keys)    # the backup that was never stopped is consistent too
 
-    def test_iki_backup_kapali_primary_yazmaya_devam_eder(self):
+    def test_primary_keeps_writing_with_both_backups_down(self):
         self.kill(self.backup1)
         self.kill(self.backup2)
-        # İlk SET'te ölü backup'lar fark edilip "behind" işaretlenir. Windows'ta reddedilen
-        # bağlantı geç bildirildiği için bu ilk SET ~2 sn sürebilir.
-        self.assertEqual(ask(self.primary, "SET ilk x", timeout=10), RESP_OK)
-        # Sonrakiler artık ölü backup'ları beklememeli
+        # With the first SET the dead backups are noticed and marked "behind". On Windows a refused
+        # connection is reported late, so this first SET can take ~2 s.
+        self.assertEqual(ask(self.primary, "SET first x", timeout=10), RESP_OK)
+        # The following ones must no longer wait for the dead backups
         t0 = time.monotonic()
         self.write([(f"k{i}", "v") for i in range(20)])
         self.assertLess(time.monotonic() - t0, 2.0)
