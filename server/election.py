@@ -21,6 +21,10 @@ Tasarım: zaman ve ağ dışarıdan verilir, böylece sınıf ağsız ve bekleme
   - send(peer, line) -> cevap satırı ya da None: varsayılanı KVClient ile TCP; testlerde
     diğer Election nesnesinin handle()'ını doğrudan çağıran bir fonksiyon.
   - rng: rastgele seçim süreleri için (testlerde tohumlu random.Random).
+Mesajlar eşlere PARALEL gönderilir (_broadcast): Windows kapalı bir porta bağlanmayı hemen
+reddetmiyor, 0,3 sn'lik zaman aşımını dolduruyor. Sırayla gönderilseydi, ölü leader listede önce
+geldiğinde canlı eşe giden VOTE 0,3 sn gecikirdi; bu sürede diğer follower da aday olup oyları
+bölebiliyordu (Windows ölçümünde görüldü: bir tekrarda iki tur split vote, 6,5 sn).
 Kilit, ağ beklenirken TUTULMAZ: iki aday aynı anda birbirine VOTE gönderirse, ikisi de karşı
 tarafın isteğini cevaplayabilmeli (kilit tutulsaydı ikisi de karşı tarafın zaman aşımını beklerdi).
 """
@@ -208,12 +212,34 @@ class Election:
         log.info("term %s: aday oldum", self._term)
         return self._term
 
+    def _broadcast(self, line):
+        """line'ı bütün eşlere AYNI ANDA gönder; cevapları eş sırasıyla döndür (None: cevap yok).
+
+        Her eş için bir thread: yavaş ya da kapalı bir eş diğerlerine giden mesajı geciktirmez.
+        Toplam süre en yavaş eşinki kadar (send'in kendi zaman aşımı), toplamı değil.
+        """
+        replies = [None] * len(self._peers)
+
+        def ask(i, peer):
+            try:
+                replies[i] = self._send(peer, line)
+            except Exception:                                     # taşıma hata fırlatmamalı; yine de "cevap yok"
+                log.exception("%s'e gönderilemedi", peer)
+
+        threads = [threading.Thread(target=ask, args=(i, peer), daemon=True)
+                   for i, peer in enumerate(self._peers)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        return replies
+
     def _run_election(self, term):
         """VOTE'ları gönder, oyları say, çoğunluk varsa leader ol."""
         votes = 1                                                 # kendi oyumuz
         line = format_vote(term, self._me)
-        for peer in self._peers:
-            reply = parse_vote_reply(self._send(peer, line) or "")
+        for raw in self._broadcast(line):
+            reply = parse_vote_reply(raw or "")
             if reply is None:
                 continue                                          # ulaşılamadı ya da bozuk: oy yok
             granted, their_term = reply
@@ -241,8 +267,8 @@ class Election:
     def _send_heartbeats(self, term):
         line = format_lead(term, self._me)
         acks = 1                                                  # kendimiz
-        for peer in self._peers:
-            reply = parse_lead_reply(self._send(peer, line) or "")
+        for raw in self._broadcast(line):
+            reply = parse_lead_reply(raw or "")
             if reply is None:
                 continue                                          # ulaşılamadı: onay yok
             accepted, their_term = reply

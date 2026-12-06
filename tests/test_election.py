@@ -390,6 +390,53 @@ class TestBozukCevaplar(unittest.TestCase):
         self.assertIsNotNone(took)
 
 
+class TestParalelGonderim(unittest.TestCase):
+    """Kapalı bir eş (Windows'ta bağlanma 0,3 sn'lik zaman aşımına kadar sürer) canlı eşe giden
+    mesajı geciktirmemeli. Sırayla gönderilseydi, ölü eş listede önce geldiğinde canlı eşe giden
+    VOTE 0,3 sn gecikir ve bu sürede diğer follower da aday olup oyları bölebilirdi (Windows, 06.12)."""
+
+    DEAD, ALIVE = (HOST, 5001), (HOST, 5002)
+
+    def make(self, answer_for_alive):
+        arrivals = []
+        start = [None]
+
+        def send(peer, line):
+            if peer == self.DEAD:
+                time.sleep(0.3)                           # Windows: kapalı port zaman aşımını doldurur
+                return None
+            arrivals.append((line.split()[0], time.monotonic() - start[0]))
+            return answer_for_alive(line)
+
+        now = [0.0]
+        node = Election(5000, [self.DEAD, self.ALIVE], send=send, timeout_range=(0.1, 0.2),
+                        heartbeat=0.05, rng=random.Random(1), clock=lambda: now[0])
+        return node, now, start, arrivals
+
+    def test_vote_kapali_ese_takilmaz(self):
+        node, now, start, arrivals = self.make(lambda line: f"VOTE_OK {line.split()[1]}"
+                                               if line.startswith("VOTE") else f"OK {line.split()[1]}")
+        node.tick()                                       # sayaç başlar
+        now[0] = 1.0                                      # seçim süresi doldu
+        start[0] = time.monotonic()
+        node.tick()                                       # aday olur, VOTE gönderir, leader olur, LEAD gönderir
+        votes = [t for kind, t in arrivals if kind == "VOTE"]
+        self.assertEqual(len(votes), 1)
+        self.assertLess(votes[0], 0.1)                    # ölü eşi beklemedi
+        self.assertTrue(node.is_leader())                 # 2 oy (kendisi + canlı eş) = çoğunluk
+
+    def test_lead_kapali_ese_takilmaz(self):
+        node, now, start, arrivals = self.make(lambda line: f"OK {line.split()[1]}")
+        node._term, node._state, node._leader, node._last_quorum = 3, LEADER, 5000, 0.0
+        node._deadline, node._next_heartbeat = 10.0, 0.0
+        now[0] = 0.1
+        start[0] = time.monotonic()
+        node.tick()
+        leads = [t for kind, t in arrivals if kind == "LEAD"]
+        self.assertEqual(len(leads), 1)
+        self.assertLess(leads[0], 0.1)
+
+
 class TestSure(unittest.TestCase):
     """Ölçüm için çevrimdışı tahmin: leader düşünce yeni leader ne zaman? (bölüm 7'deki tablo)"""
 

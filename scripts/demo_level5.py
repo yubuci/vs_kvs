@@ -124,6 +124,12 @@ def run_demo(config, stop="leader", key_count=KEY_COUNT, out=print):
             out(format_leader_report(client.leaders()))
             term, leader_port = leader
 
+            # Açılışta her sunucu diğerlerinden veri çeker (Level 4 toparlanması) ve o sırada SET/GET'e
+            # ERR SYNCING der. Windows'ta bu, seçimden UZUN sürebiliyor (henüz açılmamış bir eşe bağlanmak
+            # zaman aşımına kadar bekler): leader hazır olsa da yazmadan önce herkesin hazır olması beklenir.
+            synced = all(wait_synced(s["host"], s["port"]) for s in servers)
+            check(synced, "all three servers finished their start-up recovery (no ERR SYNCING)")
+
             out(f"\n   Writing {key_count} keys (each one on two servers) ...")
             answers = Counter(client.send_command(f"SET {key_name(i)} value-{i}") for i in range(key_count))
             check(answers[RESP_OK] == key_count, f"{answers[RESP_OK]} of {key_count} SETs answered OK")
