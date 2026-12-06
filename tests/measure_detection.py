@@ -1,5 +1,5 @@
 """
-Failure detection time and false alarms (Level 5, Öğrenci1).
+Failure detection time and false alarms (Level 5).
 
 Part 1, detection time: three real servers with self-healing. One server is killed (a crash:
 the process ends at once, all its connections close). The other two servers log the moment

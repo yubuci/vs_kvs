@@ -1,0 +1,45 @@
+tur,duzen,replicas,kapali,tahmin,olcum,oran_ort,oran_maks
+tahmin,modN,1,1 sunucu,,,0.3333,0.3352
+tahmin,modN,1,2 sunucu,,,0.6667,0.6696
+tahmin,modN,2,1 sunucu,,,0.0000,0.0000
+tahmin,modN,2,2 sunucu,,,0.3333,0.3352
+tahmin,vnode 1,1,1 sunucu,,,0.3333,0.4883
+tahmin,vnode 1,1,2 sunucu,,,0.6667,0.9150
+tahmin,vnode 1,2,1 sunucu,,,0.0000,0.0000
+tahmin,vnode 1,2,2 sunucu,,,0.3333,0.4883
+tahmin,vnode 10,1,1 sunucu,,,0.3333,0.4355
+tahmin,vnode 10,1,2 sunucu,,,0.6667,0.7732
+tahmin,vnode 10,2,1 sunucu,,,0.0000,0.0000
+tahmin,vnode 10,2,2 sunucu,,,0.3333,0.4540
+tahmin,vnode 50,1,1 sunucu,,,0.3333,0.3616
+tahmin,vnode 50,1,2 sunucu,,,0.6667,0.6876
+tahmin,vnode 50,2,1 sunucu,,,0.0000,0.0000
+tahmin,vnode 50,2,2 sunucu,,,0.3333,0.3729
+tahmin,vnode 200,1,1 sunucu,,,0.3333,0.3484
+tahmin,vnode 200,1,2 sunucu,,,0.6667,0.6960
+tahmin,vnode 200,2,1 sunucu,,,0.0000,0.0000
+tahmin,vnode 200,2,2 sunucu,,,0.3333,0.3476
+olcum,modN,1,5000,70,70,,
+olcum,modN,1,5001,84,84,,
+olcum,modN,1,5002,96,96,,
+olcum,modN,1,5000+5001,154,154,,
+olcum,modN,1,5000+5002,166,166,,
+olcum,modN,1,5001+5002,180,180,,
+olcum,modN,2,5000,0,0,,
+olcum,modN,2,5001,0,0,,
+olcum,modN,2,5002,0,0,,
+olcum,modN,2,5000+5001,70,70,,
+olcum,modN,2,5000+5002,96,96,,
+olcum,modN,2,5001+5002,84,84,,
+olcum,vnode 50,1,5000,92,92,,
+olcum,vnode 50,1,5001,77,77,,
+olcum,vnode 50,1,5002,81,81,,
+olcum,vnode 50,1,5000+5001,169,169,,
+olcum,vnode 50,1,5000+5002,173,173,,
+olcum,vnode 50,1,5001+5002,158,158,,
+olcum,vnode 50,2,5000,0,0,,
+olcum,vnode 50,2,5001,0,0,,
+olcum,vnode 50,2,5002,0,0,,
+olcum,vnode 50,2,5000+5001,80,80,,
+olcum,vnode 50,2,5000+5002,88,88,,
+olcum,vnode 50,2,5001+5002,82,82,,

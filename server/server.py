@@ -60,7 +60,7 @@ L5_COMMANDS = (CMD_PING, CMD_VOTE, CMD_LEAD, CMD_VIEW, CMD_LEADER)
 def _optional(module, name):
     """The class `name` from `module`, or None while that module does not exist yet.
 
-    Level 5 is built by three people: repair.py (Öğrenci3) arrives later. Until then the server
+    Level 5 is built by three people, and repair.py arrives later. Until then the server
     uses the stand-in below. Only a MISSING module is tolerated;
     an error inside an existing module is raised as usual.
     """
@@ -266,7 +266,7 @@ def execute_l5(node, req):
 
 
 class PendingViews:
-    """Stand-in for server/repair.py (Öğrenci3) until it exists: the view never changes.
+    """Stand-in for server/repair.py until it exists: the view never changes.
 
     Ownership stays the Level 4 one (all servers), so a self-healing server without the real
     modules behaves like Level 4 apart from answering PING.
@@ -439,14 +439,14 @@ def handle_client(conn, addr, node):
             try:
                 response = execute_request(node, req)
             except Exception:            # an unexpected error must not bring the server down
-                log.exception("istek islenirken hata")
+                log.exception("error while handling a request")
                 response = ERR_UNKNOWN
 
             # send() may transmit only part of the data; sendall() sends all of it
             conn.sendall(encode_line(response))
     except (ConnectionError, OSError) as e:
         # Client disconnected abruptly (e.g. Ctrl+C): only this thread ends, the server keeps running
-        log.info("baglanti koptu: %s:%s (%s)", addr[0], addr[1], e)
+        log.info("connection lost: %s:%s (%s)", addr[0], addr[1], e)
     finally:
         conn.close()
         log.info("ayrildi: %s:%s", addr[0], addr[1])
@@ -483,7 +483,7 @@ def serve(host, port, node, on_ready=None, stop_event=None):
     srv.listen(512)                      # backlog: lets 300 clients connect at the same time
     # accept() returns after 1 s at the latest; on Windows this is the only way Ctrl+C is noticed
     srv.settimeout(1.0)
-    log.info("dinleniyor: %s:%s", host, port)
+    log.info("listening on %s:%s", host, port)
 
     if on_ready is not None:
         # From here on connections are queued by the OS and accepted by the loop below,
@@ -507,9 +507,9 @@ def serve(host, port, node, on_ready=None, stop_event=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Key-Value-Store sunucusu")
-    parser.add_argument("--host", default="127.0.0.1", help="dinlenecek adres (varsayılan: 127.0.0.1)")
-    parser.add_argument("--port", type=int, required=True, help="dinlenecek port")
+    parser = argparse.ArgumentParser(description="Key-value store server")
+    parser.add_argument("--host", default="127.0.0.1", help="address to listen on (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, required=True, help="port to listen on")
     parser.add_argument("--role", choices=[ROLE_PRIMARY, ROLE_BACKUP], default=None,
                         help="replication role; omit for a standalone server (Level 1 behaviour)")
     parser.add_argument("--peers", default="",
@@ -545,14 +545,14 @@ def main():
     if args.cluster:
         try:
             config = load_shard_config(args.cluster)
-            # "replicas" in the file (Öğrenci2, config 1.3); missing = 1; --replicas overrides
+            # "replicas" in the file (config 1.3); missing = 1; --replicas overrides
             replicas = args.replicas if args.replicas is not None else config.get("replicas", 1)
             if replicas >= 2:
                 replication = replica_settings(config, args.host, args.port, replicas,
                                                args.placement, args.vnodes)
             else:
                 sharding = cluster_settings(config, args.host, args.port, args.placement, args.vnodes)
-            # "self_healing" in the file (Öğrenci2, config 1.4); missing = off; --self-healing overrides
+            # "self_healing" in the file (config 1.4); missing = off; --self-healing overrides
             healing = bool(args.self_healing or config.get("self_healing", False))
             if healing and not replication:
                 raise ValueError("self-healing needs replicas >= 2 (two copies to heal from)")
@@ -627,7 +627,7 @@ def main():
         serve(args.host, args.port, node, on_ready=on_ready)
     except OSError as e:
         # E.g. the port is already in use by another program
-        log.error("sunucu baslatilamadi: %s", e)  # TODO: translate log and help texts from Turkish
+        log.error("server could not be started: %s", e)  # TODO: translate log and help texts from Turkish
         raise SystemExit(1)
     finally:
         if healer is not None:

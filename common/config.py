@@ -185,9 +185,9 @@ def load_shard_config(path="servers_level3.json"):
                           f"({len(servers)}), got {replicas!r}")
 
     # Level 5. Missing -> False, so every Level 3/4 file keeps its exact old behaviour.
-    # Kayıp alan -> False: Level 3/4 dosyaları aynen eskisi gibi çalışır.
+    # Missing field -> False: Level 3/4 files keep working exactly as before.
     self_healing = data.get("self_healing", False)
-    if not isinstance(self_healing, bool):       # "true" (metin) ya da 1 kabul edilmez: tek doğru yazılış
+    if not isinstance(self_healing, bool):       # "true" (text) or 1 is not accepted: there is exactly one correct spelling
         raise ConfigError(f'{path}: "self_healing" must be true or false, got {self_healing!r}')
     if self_healing and replicas < 2:
         raise ConfigError(f'{path}: "self_healing" needs "replicas" >= 2 (with one copy per key '

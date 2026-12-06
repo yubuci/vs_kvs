@@ -1,9 +1,9 @@
-"""server/sync.py için testler (gerçek soketlerle, server.py olmadan).
+"""Tests for server/sync.py (with real sockets, without server.py).
 
-serve_sync, testin kendi küçük primary'si içinden doğrudan çağrılır; böylece
-server.py'deki SYNC bağlantısı (Öğrenci1) olmadan da iki taraf birlikte denenir.
+serve_sync is called directly from the test's own small primary; so both sides are tried
+together without the SYNC wiring in server.py.
 
-Çalıştırma (depo kökünden):
+Run (from the repository root):
     python -m unittest tests.test_sync -v
 """
 
@@ -18,11 +18,11 @@ from server.store import Store
 from server.sync import pull_sync, recover_from_peers, serve_sync
 
 HOST = "127.0.0.1"
-BACKUP_PORT = 5999      # pull_sync'e verilen "benim portum"; gerçekte dinlenmez, yalnızca SYNC satırına yazılır
+BACKUP_PORT = 5999      # the "my port" given to pull_sync; nothing really listens on it, it is only written into the SYNC line
 
 
 class FakeReplicator:
-    """Replicator'ın serve_sync'in kullandığı kısmı: mark_alive ve status."""
+    """The part of the Replicator used by serve_sync: mark_alive and status."""
 
     def __init__(self, peers, events=None):
         self._status = {p: "behind" for p in peers}
@@ -40,7 +40,7 @@ class FakeReplicator:
 
 
 class SpyStore(Store):
-    """snapshot()'ın ne zaman çağrıldığını kaydeden Store (sıra testi için)."""
+    """A Store that records when snapshot() was called (for the order test)."""
 
     def __init__(self, events):
         super().__init__()
@@ -52,9 +52,9 @@ class SpyStore(Store):
 
 
 class TinyServer:
-    """Tek amaçlı test sunucusu: her bağlantıda handler(conn, addr) çağırır.
+    """A single-purpose test server: calls handler(conn, addr) for every connection.
 
-    Port 0 ile açılır, işletim sistemi boş bir port verir (testler çakışmaz).
+    Opened with port 0, so the operating system gives a free port (the tests do not clash).
     """
 
     def __init__(self, handler):
@@ -81,7 +81,7 @@ class TinyServer:
             conn.settimeout(5)
             try:
                 self.handler(conn, addr)
-            except Exception as e:            # test sunucusundaki hata testte görünsün
+            except Exception as e:            # an error in the test server must show up in the test
                 self.errors.append(e)
             finally:
                 conn.close()
@@ -93,7 +93,7 @@ class TinyServer:
 
 
 def primary_handler(store, replicator, want=None):
-    """Gerçek akışın aynısı: SYNC satırını oku, ayrıştır, serve_sync'i çağır."""
+    """The same as the real flow: read the SYNC line, parse it, call serve_sync."""
     def handler(conn, addr):
         reader = conn.makefile("r", encoding=ENCODING, newline="\n")
         req = parse_line(read_line(reader))
@@ -103,19 +103,19 @@ def primary_handler(store, replicator, want=None):
 
 
 def scripted_handler(lines, close_early=False):
-    """SYNC satırını okur ve hazır satırları gönderir (bozuk primary taklidi)."""
+    """Reads the SYNC line and sends prepared lines (imitates a broken primary)."""
     def handler(conn, addr):
         reader = conn.makefile("r", encoding=ENCODING, newline="\n")
         read_line(reader)
         for line in lines:
             conn.sendall(encode_line(line))
         if close_early:
-            return                            # END göndermeden kapat
+            return                            # close without sending END
     return handler
 
 
 def free_port():
-    """Kimsenin dinlemediği bir port (bağlantı reddedilsin diye)."""
+    """A port nobody listens on (so that the connection is refused)."""
     s = socket.socket()
     s.bind((HOST, 0))
     port = s.getsockname()[1]
@@ -125,14 +125,14 @@ def free_port():
 
 class SyncTestBase(unittest.TestCase):
     def setUp(self):
-        logging.disable(logging.WARNING)      # beklenen uyarılar test çıktısını kirletmesin
+        logging.disable(logging.WARNING)      # expected warnings must not clutter the test output
         self.servers = []
 
     def tearDown(self):
         logging.disable(logging.NOTSET)
         for s in self.servers:
             s.close()
-            self.assertEqual(s.errors, [], "test sunucusunda hata")
+            self.assertEqual(s.errors, [], "error in the test server")
 
     def start(self, handler):
         srv = TinyServer(handler)
@@ -141,45 +141,45 @@ class SyncTestBase(unittest.TestCase):
 
 
 class TestSyncRoundTrip(SyncTestBase):
-    """serve_sync + pull_sync birlikte."""
+    """serve_sync + pull_sync together."""
 
     def sync_into(self, primary_store, backup_store, replicator=None):
         srv = self.start(primary_handler(primary_store, replicator))
         return pull_sync(HOST, srv.port, BACKUP_PORT, backup_store)
 
-    def test_bos_depo(self):
+    def test_empty_store(self):
         backup = Store()
         self.assertEqual(self.sync_into(Store(), backup), 0)
         self.assertEqual(backup.count(), 0)
 
-    def test_tam_depo_256_kayit(self):
+    def test_full_store_256_records(self):
         primary = Store()
         for i in range(MAX_KEYS):
-            primary.set(f"k{i:03d}", f"değer {i} çğışöü  iki boşluk ")
+            primary.set(f"k{i:03d}", f"value {i} çğışöü  two spaces ")
         backup = Store()
         self.assertEqual(self.sync_into(primary, backup), MAX_KEYS)
-        # seq'ler dahil birebir aynı
+        # exactly the same, including the seqs
         self.assertEqual(backup.snapshot(), primary.snapshot())
 
-    def test_en_uzun_value(self):
+    def test_longest_value(self):
         primary = Store()
-        primary.set("uzun", "x" * MAX_VALUE_LEN)
+        primary.set("long", "x" * MAX_VALUE_LEN)
         backup = Store()
         self.assertEqual(self.sync_into(primary, backup), 1)
-        self.assertEqual(backup.get("uzun"), "x" * MAX_VALUE_LEN)
+        self.assertEqual(backup.get("long"), "x" * MAX_VALUE_LEN)
 
-    def test_backuptaki_daha_yeni_deger_ezilmez(self):
+    def test_newer_value_on_backup_is_not_overwritten(self):
         primary = Store()
-        primary.set("a", "eski")              # seq 1
+        primary.set("a", "old")              # seq 1
         primary.set("b", "primary")           # seq 2
         backup = Store()
-        backup.apply_replicated("a", "yeni", 10)     # REPL ile daha yeni bir değer gelmiş olsun
-        backup.apply_replicated("b", "çok eski", 1)  # backup'taki b daha eski
+        backup.apply_replicated("a", "new", 10)     # let a newer value have arrived with REPL
+        backup.apply_replicated("b", "very old", 1)  # b on the backup is older
         self.sync_into(primary, backup)
-        self.assertEqual(backup.get("a"), "yeni")      # seq 10 > 1: korunur
-        self.assertEqual(backup.get("b"), "primary")   # seq 2 > 1: güncellenir
+        self.assertEqual(backup.get("a"), "new")      # seq 10 > 1: kept
+        self.assertEqual(backup.get("b"), "primary")   # seq 2 > 1: updated
 
-    def test_iki_kez_sync_ayni_sonuc(self):
+    def test_sync_twice_same_result(self):
         primary = Store()
         for i in range(20):
             primary.set(f"k{i}", f"v{i}")
@@ -189,7 +189,7 @@ class TestSyncRoundTrip(SyncTestBase):
         self.assertEqual(backup.snapshot(), primary.snapshot())
 
     def test_replicator_none(self):
-        # Rolsüz sunucu: replicator yok, serve_sync yine çalışmalı
+        # A server without a role: no replicator, serve_sync must still work
         primary = Store()
         primary.set("k", "v")
         backup = Store()
@@ -197,32 +197,32 @@ class TestSyncRoundTrip(SyncTestBase):
 
 
 class TestServeSync(SyncTestBase):
-    """Primary tarafının kuralları."""
+    """Rules on the primary side."""
 
-    def test_mark_alive_dogru_adresle(self):
+    def test_mark_alive_with_right_address(self):
         rep = FakeReplicator([(HOST, BACKUP_PORT)])
         srv = self.start(primary_handler(Store(), rep))
         pull_sync(HOST, srv.port, BACKUP_PORT, Store())
-        # Bağlantının kaynak portu değil, SYNC satırındaki dinleme portu
+        # Not the source port of the connection but the listening port in the SYNC line
         self.assertEqual(rep.calls, [(HOST, BACKUP_PORT)])
         self.assertEqual(rep.status()[(HOST, BACKUP_PORT)], "alive")
 
-    def test_sira_once_mark_alive_sonra_snapshot(self):
+    def test_order_mark_alive_then_snapshot(self):
         events = []
         rep = FakeReplicator([(HOST, BACKUP_PORT)], events)
         srv = self.start(primary_handler(SpyStore(events), rep))
         pull_sync(HOST, srv.port, BACKUP_PORT, Store())
         self.assertEqual(events, ["mark_alive", "snapshot"])
 
-    def test_bilinmeyen_backup_uyari(self):
+    def test_unknown_backup_warning(self):
         logging.disable(logging.NOTSET)
-        rep = FakeReplicator([(HOST, 6000)])          # BACKUP_PORT listede yok
+        rep = FakeReplicator([(HOST, 6000)])          # BACKUP_PORT is not in the list
         srv = self.start(primary_handler(Store(), rep))
         with self.assertLogs("sync", level="WARNING") as cm:
             pull_sync(HOST, srv.port, BACKUP_PORT, Store())
         self.assertTrue(any("--peers" in m for m in cm.output))
 
-    def test_donus_degeri(self):
+    def test_return_value(self):
         primary = Store()
         for i in range(5):
             primary.set(f"k{i}", "v")
@@ -234,33 +234,33 @@ class TestServeSync(SyncTestBase):
             b.close()
 
 
-class TestPullSyncHatalar(SyncTestBase):
-    """Backup tarafı hiçbir durumda istisna fırlatmamalı."""
+class TestPullSyncErrors(SyncTestBase):
+    """The backup side must never raise."""
 
-    def test_primary_kapali(self):
-        # Linux reddedilen bağlantıyı anında bildirir; Windows ise birkaç kez yeniden
-        # deneyip ~2 sn sonra bildirir. Bu yüzden "hemen döner" değil, "timeout'u
-        # aşmadan, istisnasız 0 döner" kontrol edilir.
+    def test_primary_down(self):
+        # Linux reports a refused connection at once; Windows retries a few times and reports
+        # it after ~2 s. So the check is not "returns at once" but "returns 0 without an
+        # exception, within the timeout".
         timeout = 1.0
         t0 = time.monotonic()
         self.assertEqual(pull_sync(HOST, free_port(), BACKUP_PORT, Store(), timeout=timeout), 0)
         self.assertLess(time.monotonic() - t0, timeout + 1.0)
 
-    def test_primary_sync_tanimiyor(self):
-        # Ör. server.py'de SYNC bağlantısı henüz yok: sunucu ERR UNKNOWN döner
+    def test_primary_does_not_know_sync(self):
+        # E.g. server.py has no SYNC wiring yet: the server returns ERR UNKNOWN
         srv = self.start(scripted_handler(["ERR UNKNOWN"]))
         backup = Store()
         self.assertEqual(pull_sync(HOST, srv.port, BACKUP_PORT, backup), 0)
         self.assertEqual(backup.count(), 0)
 
-    def test_end_gelmeden_kopma(self):
+    def test_disconnect_before_end(self):
         srv = self.start(scripted_handler(["ENTRY 1 a x", "ENTRY 2 b y"], close_early=True))
         backup = Store()
         self.assertEqual(pull_sync(HOST, srv.port, BACKUP_PORT, backup), 2)
-        self.assertEqual(backup.get("b"), "y")        # gelenler uygulanmış olarak kalır
+        self.assertEqual(backup.get("b"), "y")        # what arrived stays applied
 
-    def test_bozuk_satir_atlanir(self):
-        lines = ["ENTRY 1 a x", "ENTRY abc b y", "ENTRY 3 bu_key_17_karakte z", "BOZUK", "ENTRY 4 d w", "END"]
+    def test_broken_line_is_skipped(self):
+        lines = ["ENTRY 1 a x", "ENTRY abc b y", "ENTRY 3 this_key_17_chars z", "BROKEN", "ENTRY 4 d w", "END"]
         srv = self.start(scripted_handler(lines))
         backup = Store()
         self.assertEqual(pull_sync(HOST, srv.port, BACKUP_PORT, backup), 2)
@@ -268,26 +268,26 @@ class TestPullSyncHatalar(SyncTestBase):
         self.assertEqual(backup.get("d"), "w")
         self.assertEqual(backup.count(), 2)
 
-    def test_primary_cevap_vermiyor(self):
-        def sessiz(conn, addr):
-            time.sleep(1.0)                           # hiçbir şey göndermeden bekle
-        srv = self.start(sessiz)
+    def test_primary_not_answering(self):
+        def quiet(conn, addr):
+            time.sleep(1.0)                           # wait without sending anything
+        srv = self.start(quiet)
         t0 = time.monotonic()
         self.assertEqual(pull_sync(HOST, srv.port, BACKUP_PORT, Store(), timeout=0.3), 0)
         self.assertLess(time.monotonic() - t0, 1.0)
 
-    def test_backup_dolu(self):
-        # Backup'ta primary'de olmayan 256 key var: yeni key'ler ERR FULL, istisna yok
+    def test_backup_full(self):
+        # The backup has 256 keys that are not on the primary: the new keys get ERR FULL, no exception
         backup = Store()
         for i in range(MAX_KEYS):
-            backup.apply_replicated(f"eski{i}", "v", 1)
-        srv = self.start(scripted_handler(["ENTRY 5 yeni x", "END"]))
+            backup.apply_replicated(f"old{i}", "v", 1)
+        srv = self.start(scripted_handler(["ENTRY 5 new x", "END"]))
         self.assertEqual(pull_sync(HOST, srv.port, BACKUP_PORT, backup), 0)
-        self.assertIsNone(backup.get("yeni"))
+        self.assertIsNone(backup.get("new"))
 
 
 def store_with(entries):
-    """[(key, value, seq), ...] içeren bir Store (eşin deposu)."""
+    """A Store containing [(key, value, seq), ...] (the peer's store)."""
     s = Store()
     for key, value, seq in entries:
         s.apply_replicated(key, value, seq)
@@ -295,27 +295,27 @@ def store_with(entries):
 
 
 class TestServeSyncWant(SyncTestBase):
-    """Level 4: serve_sync yalnızca isteyen sunucunun key'lerini gönderir."""
+    """Level 4: serve_sync only sends the keys of the requesting server."""
 
-    def test_want_yalnizca_secilenleri_gonderir(self):
+    def test_want_sends_only_selected(self):
         peer = store_with([("a1", "x", 1), ("b1", "y", 2), ("a2", "z", 3)])
         srv = self.start(primary_handler(peer, None, want=lambda key: key.startswith("a")))
         mine = Store()
-        self.assertEqual(pull_sync(HOST, srv.port, BACKUP_PORT, mine), 2)   # END geldi, 2 kayıt
+        self.assertEqual(pull_sync(HOST, srv.port, BACKUP_PORT, mine), 2)   # END arrived, 2 records
         self.assertEqual(mine.get("a1"), "x")
         self.assertEqual(mine.get("a2"), "z")
         self.assertIsNone(mine.get("b1"))
         self.assertEqual(mine.count(), 2)
 
-    def test_want_hicbirini_secmezse_yalnizca_end(self):
+    def test_want_selecting_none_sends_only_end(self):
         peer = store_with([("a", "x", 1)])
         srv = self.start(primary_handler(peer, None, want=lambda key: False))
         mine = Store()
         self.assertEqual(pull_sync(HOST, srv.port, BACKUP_PORT, mine), 0)
         self.assertEqual(mine.count(), 0)
 
-    def test_want_once_mark_alive_sonra_snapshot(self):
-        # Süzgeç sıra kuralını bozmamalı
+    def test_want_mark_alive_then_snapshot(self):
+        # The filter must not break the order rule
         events = []
         peer = SpyStore(events)
         rep = FakeReplicator([(HOST, BACKUP_PORT)], events)
@@ -323,7 +323,7 @@ class TestServeSyncWant(SyncTestBase):
         pull_sync(HOST, srv.port, BACKUP_PORT, Store())
         self.assertEqual(events, ["mark_alive", "snapshot"])
 
-    def test_want_donus_degeri_gonderilen_sayi(self):
+    def test_want_return_value_is_number_sent(self):
         peer = store_with([(f"k{i}", "v", i + 1) for i in range(10)])
         rep = FakeReplicator([])
         conn_a, conn_b = socket.socketpair()
@@ -336,13 +336,13 @@ class TestServeSyncWant(SyncTestBase):
 
 
 class TestRecoverFromPeers(SyncTestBase):
-    """Level 4: yeniden başlayan sunucu, diğer bütün sunuculardan toparlanır."""
+    """Level 4: a restarting server recovers from all other servers."""
 
     def peer(self, entries, want=None):
         srv = self.start(primary_handler(store_with(entries), None, want=want))
         return (HOST, srv.port)
 
-    def test_iki_esten_birlesir(self):
+    def test_merged_from_two_peers(self):
         p1 = self.peer([("a", "1", 1), ("b", "2", 2)])
         p2 = self.peer([("c", "3", 1)])
         mine = Store()
@@ -350,49 +350,49 @@ class TestRecoverFromPeers(SyncTestBase):
         self.assertEqual(result, {p1: 2, p2: 1})
         self.assertEqual({k: mine.get(k) for k in "abc"}, {"a": "1", "b": "2", "c": "3"})
 
-    def test_ayni_key_buyuk_seq_kazanir(self):
-        # Aynı key iki eşte farklı değerle: hangi eş önce cevap verirse versin daha yeni olan kalır
+    def test_same_key_larger_seq_wins(self):
+        # The same key on two peers with different values: whichever peer answers first, the newer one stays
         for old_first in (True, False):
             with self.subTest(old_first=old_first):
-                eski = [("k", "eski", 17)]
-                yeni = [("k", "yeni", 34)]
-                peers = [self.peer(eski), self.peer(yeni)] if old_first else [self.peer(yeni), self.peer(eski)]
+                old = [("k", "old", 17)]
+                new = [("k", "new", 34)]
+                peers = [self.peer(old), self.peer(new)] if old_first else [self.peer(new), self.peer(old)]
                 mine = Store()
                 recover_from_peers(peers, BACKUP_PORT, mine)
-                self.assertEqual(mine.get("k"), "yeni")
+                self.assertEqual(mine.get("k"), "new")
                 self.assertEqual(mine.count(), 1)
 
-    def test_kapali_es_atlanir(self):
+    def test_dead_peer_is_skipped(self):
         p1 = self.peer([("a", "1", 1)])
         dead = (HOST, free_port())
         mine = Store()
         result = recover_from_peers([dead, p1], BACKUP_PORT, mine, timeout=1.0)
-        self.assertIsNone(result[dead])           # ulaşılamadı: None (0 değil)
+        self.assertIsNone(result[dead])           # unreachable: None (not 0)
         self.assertEqual(result[p1], 1)
         self.assertEqual(mine.get("a"), "1")
 
-    def test_bos_es_sifir_kapali_es_none(self):
-        # "Bana ait key yoktu" (0) ile "eş kapalıydı" (None) ayrılabilmeli
+    def test_empty_peer_zero_dead_peer_none(self):
+        # "There were no keys of mine" (0) and "the peer was down" (None) must be distinguishable
         empty = self.peer([])
         dead = (HOST, free_port())
         result = recover_from_peers([empty, dead], BACKUP_PORT, Store(), timeout=1.0)
         self.assertEqual(result[empty], 0)
         self.assertIsNone(result[dead])
 
-    def test_hepsi_kapali_istisna_yok(self):
+    def test_all_down_no_exception(self):
         dead = [(HOST, free_port()), (HOST, free_port())]
         mine = Store()
         result = recover_from_peers(dead, BACKUP_PORT, mine, timeout=1.0)
         self.assertEqual(result, {dead[0]: None, dead[1]: None})
         self.assertEqual(mine.count(), 0)
 
-    def test_es_listesi_bos(self):
-        # Tek sunuculu küme: sorulacak kimse yok
+    def test_peer_list_empty(self):
+        # A single-server cluster: nobody to ask
         self.assertEqual(recover_from_peers([], BACKUP_PORT, Store()), {})
 
-    def test_esler_paralel_sorulur(self):
-        # İki yavaş eş (her biri 0.5 sn bekleyip cevap verir): sırayla sorulsa ~1 sn,
-        # paralel sorulunca ~0.5 sn sürer. Windows'ta kapalı eş başına ~2 sn kazandıran şey bu.
+    def test_peers_are_asked_in_parallel(self):
+        # Two slow peers (each waits 0.5 s, then answers): asked one after another ~1 s,
+        # asked in parallel ~0.5 s. This is what saves ~2 s per dead peer on Windows.
         def slow(entries):
             store = store_with(entries)
             inner = primary_handler(store, None)
@@ -408,8 +408,8 @@ class TestRecoverFromPeers(SyncTestBase):
         self.assertEqual(sorted(result.values()), [1, 1])
         self.assertLess(elapsed, 0.9)
 
-    def test_esin_bildigi_port_bizim_portumuz(self):
-        # Her eş, isteyeni SYNC satırındaki porttan tanır (want bunu kullanacak)
+    def test_peer_knows_our_listening_port(self):
+        # Every peer recognizes the requester by the port in the SYNC line (want will use it)
         seen = []
         def handler(conn, addr):
             reader = conn.makefile("r", encoding=ENCODING, newline="\n")

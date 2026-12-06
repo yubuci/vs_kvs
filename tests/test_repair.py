@@ -1,4 +1,4 @@
-"""Unit tests for server/repair.py (ViewManager): no network, fake replicator (plan 7, Aşama A).
+"""Unit tests for server/repair.py (ViewManager): no network, fake replicator (plan 7, stage A).
 
 What is checked:
     - initial view: ownership is exactly the Level 4 one
@@ -97,7 +97,7 @@ def view(view_id, *ports):
 
 
 class TestOwners(unittest.TestCase):
-    def test_baslangic_view_level4_ile_ayni(self):
+    def test_initial_view_same_as_level4(self):
         for mode in ("ring", "modn"):
             vm, node, _, _ = make_view_manager(mode=mode)
             level4 = make_owners(mode, [A, B, C], 2, 50)
@@ -105,7 +105,7 @@ class TestOwners(unittest.TestCase):
             for k in KEYS:
                 self.assertEqual(vm.owners(k), level4(k), (mode, k))
 
-    def test_iki_sunuculu_view_her_key_ikisinde(self):
+    def test_two_server_view_every_key_on_both(self):
         for mode in ("ring", "modn"):
             vm, _, _, _ = make_view_manager(mode=mode)
             self.assertEqual(vm.handle_view(view(1001, 5000, 5001)), RESP_OK)
@@ -114,13 +114,13 @@ class TestOwners(unittest.TestCase):
                 self.assertEqual(sorted(vm.owners(k)), [A, B], (mode, k))
             vm.wait_idle()
 
-    def test_tek_sunucu_kalinca_tek_sahip(self):
+    def test_single_owner_when_one_server_left(self):
         vm, _, _, _ = make_view_manager()
         vm.handle_view(view(1001, 5000))
         self.assertTrue(all(vm.owners(k) == [A] for k in KEYS))
         vm.wait_idle()
 
-    def test_yalnizca_dusenin_keyleri_tasiniyor(self):
+    def test_only_keys_of_failed_server_move(self):
         # Consistent hashing: a key that did not live on 5002 keeps exactly its owners
         vm, _, _, _ = make_view_manager()
         before = {k: vm.owners(k) for k in KEYS}
@@ -130,7 +130,7 @@ class TestOwners(unittest.TestCase):
                 self.assertEqual(vm.owners(k), before[k], k)
         vm.wait_idle()
 
-    def test_view_tam_geri_donunce_level4(self):
+    def test_level4_when_full_view_returns(self):
         vm, _, _, _ = make_view_manager()
         level4 = make_owners("ring", [A, B, C], 2, 50)
         vm.handle_view(view(1001, 5000, 5001))
@@ -140,7 +140,7 @@ class TestOwners(unittest.TestCase):
 
 
 class TestHandleView(unittest.TestCase):
-    def test_eski_view_id_stale_ve_degisiklik_yok(self):
+    def test_old_view_id_stale_and_no_change(self):
         vm, node, rep, _ = make_view_manager(keys=KEYS)
         vm.handle_view(view(2001, 5000, 5001))
         vm.wait_idle()
@@ -151,7 +151,7 @@ class TestHandleView(unittest.TestCase):
         self.assertEqual(vm.view(), (2001, [5000, 5001]))
         self.assertEqual((len(rep.calls), node.store.count()), (calls, count))
 
-    def test_ayni_view_iki_kez_ok_ve_onarim_yok(self):
+    def test_same_view_twice_ok_and_no_repair(self):
         vm, _, rep, _ = make_view_manager(keys=KEYS)
         self.assertEqual(vm.handle_view(view(1001, 5000, 5001)), RESP_OK)
         vm.wait_idle()
@@ -160,12 +160,12 @@ class TestHandleView(unittest.TestCase):
         vm.wait_idle()
         self.assertEqual(len(rep.calls), calls)
 
-    def test_bilinmeyen_port(self):
+    def test_unknown_port(self):
         vm, _, _, _ = make_view_manager()
         self.assertEqual(vm.handle_view(view(1001, 5000, 6000)), ERR_UNKNOWN)
         self.assertEqual(vm.view(), (0, PORTS))
 
-    def test_view_onarimi_arka_planda_baslatiyor(self):
+    def test_view_starts_repair_in_background(self):
         vm, _, rep, _ = make_view_manager(keys=KEYS)
         vm.handle_view(view(1001, 5000, 5001))
         vm.wait_idle()
@@ -176,7 +176,7 @@ class TestHandleView(unittest.TestCase):
 
 
 class TestRepairPush(unittest.TestCase):
-    def test_yalnizca_eksik_yeni_sahiplere_kendine_degil(self):
+    def test_only_to_missing_new_owners_not_self(self):
         vm, node, rep, _ = make_view_manager(keys=KEYS)
         old, new = make_owners("ring", [A, B, C], 2, 50), make_owners("ring", [A, B], 2, 50)
         stats = vm.repair_push(PORTS, [5000, 5001])
@@ -186,19 +186,19 @@ class TestRepairPush(unittest.TestCase):
         self.assertNotIn((HOST, 5000), {c[3] for c in rep.calls})
         self.assertEqual(stats, {"sent": len(expected), "full": 0, "down": 0})
 
-    def test_kayitli_seq_ile_gonderiyor(self):
+    def test_sends_with_stored_seq(self):
         vm, node, rep, _ = make_view_manager(keys=KEYS)
         vm.repair_push(PORTS, [5000, 5001])
         seqs = {key: seq for seq, key, _ in node.store.snapshot()}
         for seq, key, value, _addr in rep.calls:
             self.assertEqual((seq, value), (seqs[key], f"v_{key}"))
 
-    def test_degisiklik_yoksa_hic_gonderim_yok(self):
+    def test_nothing_at_all_sent_without_change(self):
         vm, _, rep, _ = make_view_manager(keys=KEYS)
         self.assertEqual(vm.repair_push(PORTS, PORTS), {"sent": 0, "full": 0, "down": 0})
         self.assertEqual(rep.calls, [])
 
-    def test_err_full_sayiliyor_onarim_durmuyor(self):
+    def test_err_full_is_counted_repair_goes_on(self):
         full_keys = set(KEYS[::3])
         vm, _, rep, _ = make_view_manager(
             keys=KEYS, script=lambda key, addr, n: FULL if key in full_keys else OK)
@@ -209,7 +209,7 @@ class TestRepairPush(unittest.TestCase):
         self.assertEqual(stats["sent"], len(new_owner_keys - full_keys))
         self.assertEqual({c[1] for c in rep.calls}, new_owner_keys)    # every key was tried
 
-    def test_geri_katilana_kendi_keyleri_gidiyor(self):
+    def test_rejoining_server_gets_its_own_keys(self):
         # 5002 comes back: we send it the keys it owns in the full view
         vm, _, rep, _ = make_view_manager(keys=KEYS)
         vm.handle_view(view(1001, 5000, 5001))
@@ -225,7 +225,7 @@ class TestRepairPush(unittest.TestCase):
 
 
 class TestRetry(unittest.TestCase):
-    def test_basarisiz_repl_viewdaki_hedefe_tekrar(self):
+    def test_failed_repl_retried_for_target_in_view(self):
         vm, _, rep, _ = make_view_manager(
             keys=KEYS, script=lambda key, addr, n: DOWN if n == 0 else OK)
         vm.handle_view(view(1001, 5000, 5001))
@@ -234,7 +234,7 @@ class TestRetry(unittest.TestCase):
         self.assertGreater(vm.last_repair["sent"], 0)
         self.assertIn((HOST, 5001), rep.alive)
 
-    def test_viewdan_cikan_hedefe_tekrar_yok(self):
+    def test_no_retry_for_target_out_of_view(self):
         vm, _, rep, _ = make_view_manager(keys=KEYS, script=lambda key, addr, n: SKIPPED)
         stats = vm.repair_push(PORTS, [5000, 5001])
         self.assertEqual(stats["sent"], 0)
@@ -251,13 +251,13 @@ class TestRetry(unittest.TestCase):
 
 
 class TestPropose(unittest.TestCase):
-    def test_degisiklik_yoksa_gonderim_yok(self):
+    def test_nothing_sent_without_change(self):
         vm, _, _, send = make_view_manager()
         self.assertEqual(vm.propose([5000, 5001, 5002], 1), {})    # initial view is never re-sent
         self.assertEqual(send.sent, [])
         self.assertEqual(vm.view(), (0, PORTS))
 
-    def test_yeni_view_ve_view_id_kurali(self):
+    def test_new_view_and_view_id_rule(self):
         vm, _, _, send = make_view_manager()
         result = vm.propose([5000, 5001], 3)
         self.assertEqual(vm.view(), (3001, [5000, 5001]))
@@ -269,7 +269,7 @@ class TestPropose(unittest.TestCase):
         self.assertEqual(vm.view()[0], 3003)
         vm.wait_idle()
 
-    def test_once_mevcut_uyeler_en_son_yeni_katilan(self):
+    def test_existing_members_first_newcomer_last(self):
         vm, _, _, send = make_view_manager(port=5001)
         vm.propose([5001, 5000], 2)                                   # 5002 down
         send.sent.clear()
@@ -278,13 +278,13 @@ class TestPropose(unittest.TestCase):
         self.assertEqual(send.sent[-1][1], "VIEW 2002 5000,5001,5002")
         vm.wait_idle()
 
-    def test_kendini_her_zaman_ekliyor_bilinmeyeni_atiyor(self):
+    def test_always_adds_itself_drops_unknown(self):
         vm, _, _, _ = make_view_manager()
         vm.propose([5001, 7777], 1)
         self.assertEqual(vm.view(), (1001, [5000, 5001]))
         vm.wait_idle()
 
-    def test_yeni_leader_ayni_uyeleri_bir_kez_duyurur(self):
+    def test_new_leader_announces_same_members_once(self):
         vm, _, _, send = make_view_manager()
         vm.propose([5000, 5001], 2)
         send.sent.clear()
@@ -294,14 +294,14 @@ class TestPropose(unittest.TestCase):
         self.assertEqual(vm.propose([5000, 5001], 4), {})
         vm.wait_idle()
 
-    def test_view_id_hic_kuculmuyor(self):
+    def test_view_id_never_decreases(self):
         vm, _, _, _ = make_view_manager()
         vm.handle_view(view(5003, 5000, 5001))
         vm.propose([5000], 2)                                         # stale leader: term 2 < 5
         self.assertEqual(vm.view(), (5004, [5000]))
         vm.wait_idle()
 
-    def test_cevap_vermeyen_uye_propose_durdurmuyor(self):
+    def test_silent_member_does_not_stop_propose(self):
         vm, _, _, send = make_view_manager()
         send.answer = None
         self.assertEqual(vm.propose([5000, 5001], 1), {5001: None})
@@ -310,7 +310,7 @@ class TestPropose(unittest.TestCase):
 
 
 class TestRejoin(unittest.TestCase):
-    def test_viewa_geri_alinan_syncing_sonra_ready(self):
+    def test_taken_back_into_view_syncing_then_ready(self):
         vm, node, _, _ = make_view_manager(port=5002)
         vm.handle_view(view(1001, 5000, 5001))                        # we were out (false alarm)
         vm.wait_idle()
@@ -320,7 +320,7 @@ class TestRejoin(unittest.TestCase):
         self.assertEqual(vm.recover_calls, [([(HOST, 5000), (HOST, 5001)], 5002, False)])
         self.assertTrue(node.ready)
 
-    def test_yeniden_baslayan_sunucu_view0_ile_tam_view_alinca(self):
+    def test_restarted_server_view0_until_full_view(self):
         # A restarted process has view 0 (it cannot see that it was out); the first full view
         # means: the others had a view without us meanwhile
         vm, node, _, _ = make_view_manager(port=5002)
@@ -330,21 +330,21 @@ class TestRejoin(unittest.TestCase):
         self.assertEqual(len(vm.recover_calls), 1)
         self.assertTrue(node.ready)
 
-    def test_ilk_arizada_hayatta_kalan_rejoin_yapmiyor(self):
+    def test_survivor_does_not_rejoin_on_first_failure(self):
         vm, node, _, _ = make_view_manager(port=5000)
         vm.handle_view(view(1001, 5000, 5001))
         self.assertTrue(node.ready)
         vm.wait_idle()
         self.assertEqual(vm.recover_calls, [])
 
-    def test_yalnizca_viewdaki_eslerden_ceker(self):
+    def test_pulls_only_from_peers_in_view(self):
         vm, _, _, _ = make_view_manager(port=5002)
         vm.handle_view(view(1001, 5000))
         vm.handle_view(view(1002, 5000, 5002))
         vm.wait_idle()
         self.assertEqual(vm.recover_calls[-1][0], [(HOST, 5000)])
 
-    def test_rejoin_hata_olsa_da_ready(self):
+    def test_ready_even_if_rejoin_fails(self):
         def broken(peers, port, store):
             raise RuntimeError("boom")
         vm, node, _, _ = make_view_manager(port=5002, recover=broken)
@@ -365,18 +365,18 @@ class TestServerIntegration(unittest.TestCase):
     def tearDown(self):
         self.vm.wait_idle()
 
-    def test_view_hook_uzerinden(self):
+    def test_view_through_hook(self):
         self.assertEqual(execute(self.node, "VIEW 1001 5000,5001"), RESP_OK)
         self.assertEqual(execute(self.node, "VIEW 1000 5000,5002"), "ERR STALE 1001")
 
-    def test_view_disindaki_sunucu_wrong_node_ilk_sahip(self):
+    def test_server_outside_view_wrong_node_first_owner(self):
         execute(self.node, "VIEW 1001 5000,5001")
         owners = make_owners("ring", [A, B], 2, 50)
         for k in KEYS[:50]:
             self.assertEqual(execute(self.node, f"GET {k}"),
                              f"ERR WRONG_NODE {owners(k)[0].rsplit(':', 1)[1]}")
 
-    def test_yeni_sahip_repl_kabul_ediyor(self):
+    def test_new_owner_accepts_repl(self):
         # 5002 is not an owner of key in the full view; after "5001 down" it is
         full = make_owners("ring", [A, B, C], 2, 50)
         key = next(k for k in KEYS if full(k) == [A, B])

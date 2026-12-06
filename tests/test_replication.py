@@ -104,31 +104,31 @@ class TestReplicator(unittest.TestCase):
         self.addCleanup(r.close)
         return r
 
-    def test_baslangicta_hepsi_alive(self):
+    def test_all_alive_at_start(self):
         r = self.replicator([(HOST, 5001), (HOST, 5002)])   # nothing is sent, so no server is needed
         self.assertEqual(r.status(), {(HOST, 5001): "alive", (HOST, 5002): "alive"})
 
-    def test_iki_backup_da_repl_alir(self):
+    def test_both_backups_get_repl(self):
         b1, b2 = self.backup(), self.backup()
         r = self.replicator([b1.addr, b2.addr])
-        r.replicate(7, "k1", "merhaba")
-        self.assertEqual(b1.received(), ["REPL 7 k1 merhaba"])
-        self.assertEqual(b2.received(), ["REPL 7 k1 merhaba"])
+        r.replicate(7, "k1", "hello")
+        self.assertEqual(b1.received(), ["REPL 7 k1 hello"])
+        self.assertEqual(b2.received(), ["REPL 7 k1 hello"])
         self.assertEqual(r.status(), {b1.addr: "alive", b2.addr: "alive"})
 
-    def test_bosluklu_value_bozulmaz(self):
+    def test_value_with_spaces_stays_intact(self):
         b = self.backup()
         r = self.replicator([b.addr])
-        r.replicate(3, "k1", "merhaba güzel dünya ")
-        self.assertEqual(b.received(), ["REPL 3 k1 merhaba güzel dünya "])
+        r.replicate(3, "k1", "hello beautiful world ")
+        self.assertEqual(b.received(), ["REPL 3 k1 hello beautiful world "])
 
-    def test_ulasilamayan_backup_behind_olur(self):
+    def test_unreachable_backup_becomes_behind(self):
         addr = (HOST, closed_port())
         r = self.replicator([addr])
         r.replicate(1, "k1", "v")                      # must not raise
         self.assertEqual(r.status(), {addr: "behind"})
 
-    def test_behind_backup_tekrar_denenmez(self):
+    def test_behind_backup_is_not_retried(self):
         addr = (HOST, closed_port())
         r = self.replicator([addr])
         r.replicate(1, "k1", "v")                      # first call: finds out the backup is dead
@@ -136,7 +136,7 @@ class TestReplicator(unittest.TestCase):
         r.replicate(2, "k2", "v")                      # second call: skipped, no connection attempt
         self.assertLess(time.perf_counter() - t0, 0.2)
 
-    def test_olu_backup_digerini_etkilemez(self):
+    def test_dead_backup_does_not_affect_the_other(self):
         b = self.backup()
         dead = (HOST, closed_port())
         r = self.replicator([dead, b.addr])                 # the dead one comes first in the list
@@ -145,7 +145,7 @@ class TestReplicator(unittest.TestCase):
         self.assertEqual(b.received(), ["REPL 1 k1 v", "REPL 2 k2 v"])
         self.assertEqual(r.status(), {dead: "behind", b.addr: "alive"})
 
-    def test_ok_olmayan_cevap_behind_yapar(self):
+    def test_non_ok_answer_makes_behind(self):
         b = self.backup(response="ERR FULL")           # answered, but did not apply the write
         r = self.replicator([b.addr])
         r.replicate(1, "k1", "v")
@@ -153,7 +153,7 @@ class TestReplicator(unittest.TestCase):
         r.replicate(2, "k2", "v")                      # behind: gets nothing more
         self.assertEqual(b.received(), ["REPL 1 k1 v"])
 
-    def test_cevap_vermeyen_backup_timeout_ile_behind(self):
+    def test_silent_backup_behind_after_timeout(self):
         b = self.backup(response=None)                 # accepts the connection, never answers
         r = self.replicator([b.addr])
         t0 = time.perf_counter()
@@ -163,7 +163,7 @@ class TestReplicator(unittest.TestCase):
         self.assertGreater(sure, 0.8)                  # waited for the 1 s timeout ...
         self.assertLess(sure, 3.0)                     # ... but not forever
 
-    def test_mark_alive_sonrasi_yeniden_repl_alir(self):
+    def test_gets_repl_again_after_mark_alive(self):
         b = self.backup(response="ERR FULL")
         r = self.replicator([b.addr])
         r.replicate(1, "k1", "v")                      # -> behind
@@ -174,7 +174,7 @@ class TestReplicator(unittest.TestCase):
         self.assertEqual(b.received(), ["REPL 1 k1 v", "REPL 3 k3 v"])
         self.assertEqual(r.status(), {b.addr: "alive"})
 
-    def test_eski_basarisizlik_yeni_mark_alive_i_ezmez(self):
+    def test_old_failure_does_not_override_new_mark_alive(self):
         # Regression (found by tests/test_cluster.py on Windows, 2026-11-20):
         # a REPL is stuck on a dead backup; meanwhile the backup restarts and its SYNC
         # calls mark_alive(); then the old REPL times out. The stale failure must NOT
@@ -188,14 +188,14 @@ class TestReplicator(unittest.TestCase):
         t.join()                                       # the old REPL fails with a timeout
         self.assertEqual(r.status(), {b.addr: "alive"})
 
-    def test_mark_alive_bilinmeyen_adres_yok_sayilir(self):
+    def test_mark_alive_unknown_address_is_ignored(self):
         b = self.backup()
         r = self.replicator([b.addr])
         r.mark_alive(HOST, 1)                          # not in the peer list: must not raise
         r.mark_alive("localhost", b.port)              # different spelling of the host: no match
         self.assertEqual(r.status(), {b.addr: "alive"})
 
-    def test_kopan_baglanti_yeniden_kurulur(self):
+    def test_broken_connection_is_reopened(self):
         # KVClient reconnects once on a broken connection; REPL is safe to resend (same seq)
         b = self.backup()
         r = self.replicator([b.addr])
@@ -205,25 +205,25 @@ class TestReplicator(unittest.TestCase):
         self.assertEqual(r.status(), {b.addr: "alive"})
         self.assertIn("REPL 2 k2 v", b.received())
 
-    def test_eszamanli_replicate_satirlari_karistirmaz(self):
+    def test_concurrent_replicate_does_not_mix_lines(self):
         # 50 threads share one connection per backup; the per-backup lock keeps lines intact
         b = self.backup()
         r = self.replicator([b.addr])
         n = 50
-        bariyer = threading.Barrier(n)
+        barrier = threading.Barrier(n)
 
-        def calis(i):
-            bariyer.wait()
-            r.replicate(i, f"k{i}", f"deger {i}")
+        def worker(i):
+            barrier.wait()
+            r.replicate(i, f"k{i}", f"value {i}")
 
-        threadler = [threading.Thread(target=calis, args=(i,)) for i in range(n)]
-        for t in threadler:
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
+        for t in threads:
             t.start()
-        for t in threadler:
+        for t in threads:
             t.join()
 
-        beklenen = sorted(f"REPL {i} k{i} deger {i}" for i in range(n))
-        self.assertEqual(sorted(b.received()), beklenen)
+        expected = sorted(f"REPL {i} k{i} value {i}" for i in range(n))
+        self.assertEqual(sorted(b.received()), expected)
         self.assertEqual(r.status(), {b.addr: "alive"})
 
 
@@ -241,7 +241,7 @@ class TestReplicatorTargets(unittest.TestCase):
         self.addCleanup(r.close)
         return r
 
-    def test_yalnizca_hedefe_gider(self):
+    def test_goes_only_to_target(self):
         b1, b2 = self.backup(), self.backup()
         r = self.replicator([b1.addr, b2.addr])
         result = r.replicate(5, "k1", "v", targets=[b2.addr])
@@ -249,12 +249,12 @@ class TestReplicatorTargets(unittest.TestCase):
         self.assertEqual(b1.received(), [])                     # not a target: nothing at all
         self.assertEqual(b2.received(), ["REPL 5 k1 v"])
 
-    def test_targets_none_herkese_gider_ve_sonuc_doner(self):
+    def test_targets_none_goes_to_all_and_returns_result(self):
         b1, b2 = self.backup(), self.backup()
         r = self.replicator([b1.addr, b2.addr])
         self.assertEqual(r.replicate(1, "k1", "v"), {b1.addr: "ok", b2.addr: "ok"})
 
-    def test_full_hedef_behind_olmaz(self):
+    def test_full_target_does_not_become_behind(self):
         # Level 4: the caller rolls the write back, so the copies stay equal; the peer stays alive
         b = self.backup(response="ERR FULL")
         r = self.replicator([b.addr])
@@ -263,7 +263,7 @@ class TestReplicatorTargets(unittest.TestCase):
         b.response = "OK"
         self.assertEqual(r.replicate(2, "k2", "v", targets=[b.addr]), {b.addr: "ok"})
 
-    def test_full_level2_modunda_behind_olur(self):
+    def test_full_becomes_behind_in_level2_mode(self):
         # Level 2 (targets=None): unchanged, a full backup has diverged
         b = self.backup(response="ERR FULL")
         r = self.replicator([b.addr])
@@ -279,20 +279,20 @@ class TestReplicatorTargets(unittest.TestCase):
         self.assertEqual(r.replicate(2, "k2", "v", targets=[dead]), {dead: "skipped"})
         self.assertLess(time.perf_counter() - t0, 0.2)          # not even tried
 
-    def test_beklenmeyen_cevap_down(self):
+    def test_unexpected_answer_down(self):
         b = self.backup(response="ERR WRONG_NODE 5000")
         r = self.replicator([b.addr])
         self.assertEqual(r.replicate(1, "k1", "v", targets=[b.addr]), {b.addr: "down"})
         self.assertEqual(r.status(), {b.addr: "behind"})
 
-    def test_bilinmeyen_hedef_istisna_firlatmaz(self):
+    def test_unknown_target_does_not_raise(self):
         b = self.backup()
         r = self.replicator([b.addr])
         unknown = (HOST, 1)
         self.assertEqual(r.replicate(1, "k1", "v", targets=[unknown]), {unknown: "down"})
         self.assertEqual(b.received(), [])
 
-    def test_bos_hedef_listesi(self):
+    def test_empty_target_list(self):
         b = self.backup()
         r = self.replicator([b.addr])
         self.assertEqual(r.replicate(1, "k1", "v", targets=[]), {})

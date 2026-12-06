@@ -1,33 +1,34 @@
 """
-"İlk ERR FULL" ölçümü (Level 3 ve 4): 3 sunucu teoride 3 × 256 = 768 kayıt tutar, pratikte kaç?
+"First ERR FULL" measurement (Level 3 and 4): in theory 3 servers hold 3 x 256 = 768 records, how many in practice?
 
-Key'ler sunuculara eşit dağılmadığı için bir sunucu diğerlerinden önce 256'ya ulaşır;
-o sunucuya düşen bir sonraki YENİ key, diğer sunucularda yer olsa bile ERR FULL alır.
-Bu betik iki şeyi ölçer:
-  - ilk ERR FULL kaçıncı key'de geliyor
-  - ilk 600 key yazılınca kaçı ERR FULL alıyor (600 key demosu sığar mı?)
+Since the keys are not spread evenly over the servers, one server reaches 256 before the others;
+the next NEW key that lands on that server gets ERR FULL, even if the other servers have room.
+This script measures two things:
+  - at which key the first ERR FULL comes
+  - how many of the first 600 keys get ERR FULL (does the 600-key demo fit?)
 
-Level 4 (--replicas 2): her key iki sunucuda saklanır, teorik üst sınır 3 × 256 / 2 = 384.
-Bir key'in İKİ sahibinden biri doluysa key ERR FULL alır (sunucu yazmayı geri alır, bkz.
-level4_gorevler.md 3.1); kabul edilen her key iki sahibine de yazılır. Demo büyüklüğü de
-değişir: Level 3 demosu 600 key, Level 4 demosu 250 key (600 sığmaz).
+Level 4 (--replicas 2): every key is stored on two servers, theoretical limit 3 x 256 / 2 = 384.
+If ONE of a key's TWO owners is full, the key gets ERR FULL (the server takes the write back, see
+the Level 4 plan 3.1); every accepted key is written to both owners. The demo size changes too:
+the Level 3 demo uses 600 keys, the Level 4 demo 250 keys (600 do not fit).
 
-Her düzen ve her key kümesi için iki sayı yan yana konur:
-  - TAHMİN: yerleştirme deterministik olduğu için ring.py ile önceden hesaplanır (sunucusuz)
-  - ÖLÇÜM:  gerçek 3 sunucuya (ayrı süreçler, --cluster) key'ler tek tek yazılır
-İkisi TAM OLARAK aynı olmalı. Farklıysa sunucunun 256 sınırında ya da yerleştirmede hata var.
+For every layout and every key set, two numbers are put side by side:
+  - PREDICTION: computed in advance with ring.py, since the placement is deterministic (no servers)
+  - MEASUREMENT: the keys are written one by one to 3 real servers (separate processes, --cluster)
+Both must be EXACTLY the same. If they differ, there is a bug in the server's 256 limit or in the placement.
 
-Ölçümde ShardedClient kullanılmaz: key'in (ilk) sahibi make_owners ile hesaplanıp doğrudan o
-sunucuya KVClient ile gidilir (aynı kural; sunucu yanlış sunucuyu WRONG_NODE ile reddeder).
+The measurement does not use ShardedClient: the (first) owner of the key is computed with make_owners
+and that server is contacted directly with KVClient (the same rule; a server rejects keys it does not
+own with WRONG_NODE).
 
-Portlar sabittir: sanal noktalar sunucu adının ("127.0.0.1:5000#i") hash'iyle yerleştiği için
-dağılım portlara bağlıdır (bkz. notlar.md, 2026-11-21). --port-sets ile farklı port kümeleri denenir.
+The ports are fixed: the virtual points are placed by the hash of the server name ("127.0.0.1:5000#i"),
+so the distribution depends on the ports (see notlar.md, 2026-11-21). --port-sets tries different port sets.
 
-Çalıştırma (depo kökünden):
-    python -m tests.measure_first_full                 # tahmin + ölçüm (birkaç dakika)
-    python -m tests.measure_first_full --offline       # yalnızca tahmin (saniyeler)
+Run (from the repository root):
+    python -m tests.measure_first_full                 # prediction + measurement (a few minutes)
+    python -m tests.measure_first_full --offline       # prediction only (seconds)
     python -m tests.measure_first_full --key-sets 10 --port-sets 3 --csv first_full.csv
-    python -m tests.measure_first_full --replicas 1 2 --csv first_full.csv   # Level 3 ve 4 yan yana
+    python -m tests.measure_first_full --replicas 1 2 --csv first_full.csv   # Level 3 and 4 side by side
 """
 
 import argparse
@@ -45,12 +46,12 @@ HOST = "127.0.0.1"
 N_SERVERS = 3
 DEMO_KEYS = 600                      # Level 3 demosu
 DEMO_KEYS_BY_REPLICAS = {1: 600, 2: 250}   # Level 4 demosu 250 key (scripts/demo_level4.py)
-# Güvercin yuvası: 3 × 256 + 1 = 769. key'de bir sunucunun dolmuş olması kesin
+# Pigeonhole: at key 3 x 256 + 1 = 769 one server is certainly full
 MAX_ATTEMPTS = N_SERVERS * MAX_KEYS + 1
 
 
 def key_stream(key_set):
-    """Bir key kümesinin key'leri; her küme farklı key'ler (en uzunu 9 karakter)."""
+    """The keys of one key set; every set has different keys (the longest has 9 characters)."""
     return [f"s{key_set:02d}_{i:04d}" for i in range(MAX_ATTEMPTS)]
 
 
@@ -59,17 +60,17 @@ def nodes_for(base_port):
 
 
 def predict(place, keys):
-    """Level 3 (tek kopya) tahmini. Dönüş: (ilk ERR FULL'un sırası (1'den), ilk 600'de ERR FULL
-    sayısı, 600'deki dağılım). plot_figures.py bunu kullanır; imza değişmedi."""
+    """Level 3 (one copy) prediction. Returns: (position of the first ERR FULL (from 1), number of
+    ERR FULL in the first 600, distribution at 600). Used by plot_figures.py; the signature did not change."""
     return predict_owners(lambda key: [place(key)], keys, DEMO_KEYS)
 
 
 def predict_owners(owners, keys, demo):
-    """Sunucusuz tahmin, n kopya: owners(key) -> [sahip, yedek, ...].
+    """Prediction without servers, n copies: owners(key) -> [owner, backup, ...].
 
-    Sahiplerden BİRİ doluysa key ERR FULL alır ve hiçbir yere yazılmaz (sunucu geri alır);
-    değilse bütün sahiplerinde bir yer kaplar. Dönüş: (ilk ERR FULL'un sırası (1'den),
-    ilk demo key'de ERR FULL sayısı, demo anındaki sunucu başına kayıt sayısı).
+    If ONE of the owners is full, the key gets ERR FULL and is written nowhere (the server takes it
+    back); otherwise it takes one place on every owner. Returns: (position of the first ERR FULL
+    (from 1), number of ERR FULL among the first demo keys, records per server at the demo point).
     """
     counts = {}
     first_full = None
@@ -77,7 +78,7 @@ def predict_owners(owners, keys, demo):
     at_demo = None
     for i, key in enumerate(keys, start=1):
         holders = owners(key)
-        if any(counts.get(h, 0) >= MAX_KEYS for h in holders):   # bir sahip dolu: ERR FULL
+        if any(counts.get(h, 0) >= MAX_KEYS for h in holders):   # an owner is full: ERR FULL
             if first_full is None:
                 first_full = i
             if i <= demo:
@@ -93,10 +94,10 @@ def predict_owners(owners, keys, demo):
 
 
 def measure(place, keys, base_port, mode, vnodes, replicas=1, demo=DEMO_KEYS):
-    """Gerçek kümede ölçüm; dönüş predict_owners() ile aynı biçimde.
+    """Measurement on the real cluster; returns the same format as predict_owners().
 
-    place(key): key'in İLK sahibi; SET oraya gider. replicas >= 2 ise sunucu diğer sahibe
-    REPL gönderir ve diğer sahip doluysa yazmayı geri alıp ERR FULL döner.
+    place(key): the FIRST owner of the key; the SET goes there. With replicas >= 2 the server sends
+    REPL to the other owner, and if that one is full it takes the write back and returns ERR FULL.
     """
     servers = [{"host": HOST, "port": base_port + i} for i in range(N_SERVERS)]
     with tempfile.TemporaryDirectory() as tmp:
@@ -107,9 +108,9 @@ def measure(place, keys, base_port, mode, vnodes, replicas=1, demo=DEMO_KEYS):
         clients = {}
         try:
             for s in servers:
-                # Level 4: açılışta toparlanma (ERR SYNCING) bitmeden yazılırsa ölçüm bozulur
+                # Level 4: writing before the start-up recovery (ERR SYNCING) is finished would spoil the measurement
                 if not wait_synced(HOST, s["port"]):
-                    raise ClusterError(f"{s['port']} açılışta toparlanmayı bitirmedi")
+                    raise ClusterError(f"{s['port']} did not finish its start-up recovery")
                 clients[node_id(HOST, s["port"])] = KVClient(HOST, s["port"], timeout=10)
             first_full = None
             full_in_demo = 0
@@ -121,10 +122,10 @@ def measure(place, keys, base_port, mode, vnodes, replicas=1, demo=DEMO_KEYS):
                     if i <= demo:
                         full_in_demo += 1
                 elif response != RESP_OK:
-                    raise RuntimeError(f"{key}: beklenmeyen cevap {response!r}")
+                    raise RuntimeError(f"{key}: unexpected answer {response!r}")
                 if first_full is not None and i >= demo:
                     break
-            # Sunuculardan gerçek kayıt sayıları (yalnızca bilgi için)
+            # Actual record counts from the servers (for information only)
             stats = {n: c.send_command("STATS") for n, c in clients.items()}
         finally:
             for c in clients.values():
@@ -138,18 +139,18 @@ def configs(vnode_list):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="İlk ERR FULL ölçümü: tahmin ve gerçek küme")
+    parser = argparse.ArgumentParser(description="First ERR FULL measurement: prediction and real cluster")
     parser.add_argument("--vnodes", type=int, nargs="+", default=[1, 10, 50, 200])
-    parser.add_argument("--key-sets", type=int, default=5, help="kaç farklı key kümesi (varsayılan 5)")
-    parser.add_argument("--base-port", type=int, default=5000, help="ilk port (varsayılan 5000)")
-    parser.add_argument("--port-sets", type=int, default=1, help="kaç port kümesi (base, +100, ...)")
-    parser.add_argument("--offline", action="store_true", help="yalnızca tahmin; sunucu başlatma")
+    parser.add_argument("--key-sets", type=int, default=5, help="number of different key sets (default 5)")
+    parser.add_argument("--base-port", type=int, default=5000, help="first port (default 5000)")
+    parser.add_argument("--port-sets", type=int, default=1, help="number of port sets (base, +100, ...)")
+    parser.add_argument("--offline", action="store_true", help="prediction only; do not start servers")
     parser.add_argument("--replicas", type=int, nargs="+", default=[1],
-                        help="kopya sayıları (1 = Level 3, 2 = Level 4; ör. --replicas 1 2)")
+                        help="numbers of copies (1 = Level 3, 2 = Level 4; e.g. --replicas 1 2)")
     parser.add_argument("--csv", default=None)
     args = parser.parse_args()
     if any(r not in DEMO_KEYS_BY_REPLICAS for r in args.replicas):
-        parser.error(f"--replicas yalnızca {sorted(DEMO_KEYS_BY_REPLICAS)} olabilir")
+        parser.error(f"--replicas can only be {sorted(DEMO_KEYS_BY_REPLICAS)}")
 
     bases = [args.base_port + 100 * i for i in range(args.port_sets)]
     rows = []
@@ -159,7 +160,7 @@ def main():
         for label, mode, v in configs(args.vnodes):
             for base in bases:
                 owners = make_owners(mode, nodes_for(base), replicas, v)
-                place = lambda key, owners=owners: owners(key)[0]      # SET ilk sahibe gider
+                place = lambda key, owners=owners: owners(key)[0]      # the SET goes to the first owner
                 for ks in range(args.key_sets):
                     keys = key_stream(ks)
                     p_first, p_demo, p_dist = predict_owners(owners, keys, demo)
@@ -171,29 +172,29 @@ def main():
                         try:
                             m_first, m_demo, _stats = measure(place, keys, base, mode, v, replicas, demo)
                         except ClusterError as e:
-                            raise SystemExit(f"Hata: küme başlatılamadı: {e}")
+                            raise SystemExit(f"Error: the cluster could not be started: {e}")
                         row.update(meas_first_full=m_first, meas_full_in_demo=m_demo,
                                    match=(m_first, m_demo) == (p_first, p_demo))
                         if not row["match"]:
                             mismatches += 1
-                            print(f"  UYUŞMAZLIK: replicas {replicas}, {label}, port {base}, küme {ks}: "
-                                  f"tahmin {p_first}/{p_demo}, ölçüm {m_first}/{m_demo}")
+                            print(f"  MISMATCH: replicas {replicas}, {label}, port {base}, key set {ks}: "
+                                  f"predicted {p_first}/{p_demo}, measured {m_first}/{m_demo}")
                     rows.append(row)
-                print(f"  replicas {replicas}, {label}, port {base}: bitti", flush=True)
+                print(f"  replicas {replicas}, {label}, port {base}: done", flush=True)
 
-    src = "tahmin" if args.offline else "ölçüm (tahminle karşılaştırmalı)"
+    src = "predicted" if args.offline else "measurement (compared with the prediction)"
     key_first = "pred_first_full" if args.offline else "meas_first_full"
     key_demo = "pred_full_in_demo" if args.offline else "meas_full_in_demo"
     for replicas in args.replicas:
         demo = DEMO_KEYS_BY_REPLICAS[replicas]
         limit = N_SERVERS * MAX_KEYS // replicas
-        print(f"\n### İlk ERR FULL, {N_SERVERS} sunucu, replicas {replicas} ({src}; {args.key_sets} key kümesi"
-              + (f", {len(bases)} port kümesi" if len(bases) > 1 else f", portlar {bases[0]}...") + ")\n")
-        head = (f"| Düzen | İlk ERR FULL (medyan) | En küçük – en büyük | {demo} key'de ERR FULL (medyan) "
-                f"| {demo} key sığdı |")
+        print(f"\n### First ERR FULL, {N_SERVERS} servers, replicas {replicas} ({src}; {args.key_sets} key sets"
+              + (f", {len(bases)} port sets" if len(bases) > 1 else f", portlar {bases[0]}...") + ")\n")
+        head = (f"| Layout | First ERR FULL (median) | Min - max | ERR FULL at {demo} keys (median) "
+                f"| {demo} keys fit |")
         sep = "|---|---|---|---|---|"
         if not args.offline:
-            head += " Tahmin = ölçüm |"
+            head += " Prediction = measurement |"
             sep += "---|"
         print(head)
         print(sep)
@@ -207,10 +208,10 @@ def main():
             if not args.offline:
                 line += f" {sum(r['match'] for r in g)}/{len(g)} |"
             print(line)
-        print(f"\nTeorik üst sınır: {N_SERVERS} × {MAX_KEYS} / {replicas} = {limit} key.")
+        print(f"\nTheoretical limit: {N_SERVERS} x {MAX_KEYS} / {replicas} = {limit} keys.")
     if not args.offline:
-        print("Tahmin ve ölçüm her çalıştırmada aynı." if mismatches == 0
-              else f"DİKKAT: {mismatches} çalıştırmada tahmin ile ölçüm farklı.")
+        print("Prediction and measurement are the same in every run." if mismatches == 0
+              else f"CAUTION: prediction and measurement differ in {mismatches} runs.")
 
     if args.csv:
         fields = list(rows[0].keys())

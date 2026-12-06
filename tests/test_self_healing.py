@@ -1,4 +1,4 @@
-"""Level 5 integration tests: three real server processes with "self_healing": true (plan 7, Aşama B).
+"""Level 5 integration tests: three real server processes with "self_healing": true (plan 7, stage B).
 
 Every test starts its own cluster on free ports (temporary servers_level5.json-style file).
 Expected state is computed BEFOREHAND with make_owners for the view the cluster should reach;
@@ -124,7 +124,7 @@ class HealingClusterBase(unittest.TestCase):
         self.assertTrue(ok, f"no single leader: {self.leaders()}")
         return found[-1]
 
-    LOG_WORDS = ("view", "repair", "rejoin", "READY", "leader", "failure detector", "toparlanma",
+    LOG_WORDS = ("view", "repair", "rejoin", "READY", "leader", "failure detector", "recovery",
                  "SYNC", "Traceback", "Error", "error", "failed", "VIEW")
 
     def log_summary(self, per_server=60):
@@ -193,7 +193,7 @@ class HealingClusterBase(unittest.TestCase):
 
 class TestSelfHealing(HealingClusterBase):
 
-    def test_baslangicta_tek_leader_ve_tam_view(self):
+    def test_single_leader_and_full_view_at_start(self):
         leader = self.wait_leader()
         self.assertIn(leader, self.ports)
         terms = {t for t, _ in self.leaders().values()}
@@ -205,7 +205,7 @@ class TestSelfHealing(HealingClusterBase):
             third = next(p for p in self.ports if node_id(HOST, p) not in owners(k))
             self.assertEqual(self.ask(third, f"GET {k}"), f"ERR WRONG_NODE {first}")
 
-    def test_follower_olunce_iki_sunucu_her_key_iki_kopyada(self):
+    def test_follower_down_two_servers_every_key_twice(self):
         leader = self.wait_leader()
         self.write([f"k{i}" for i in range(N_KEYS)])
         victim = next(p for p in self.ports if p != leader)
@@ -217,7 +217,7 @@ class TestSelfHealing(HealingClusterBase):
         self.assertEqual(self.agreed_leader(), leader)      # the leader did not change
         print(f"\n  follower {victim} down: repaired after {took:.1f} s (incl. polling)")
 
-    def test_leader_olunce_yeni_leader_ve_onarim(self):
+    def test_leader_down_new_leader_and_repair(self):
         leader = self.wait_leader()
         term_before = self.leaders()[leader][0]
         self.write([f"k{i}" for i in range(N_KEYS)])
@@ -230,7 +230,7 @@ class TestSelfHealing(HealingClusterBase):
             self.assertEqual(self.ask(p, "STATS"), f"STATS {N_KEYS}")
         print(f"\n  leader {leader} down: new leader {new_leader}, repaired after {took:.1f} s")
 
-    def test_yeniden_baslayan_sunucu_kendi_keylerini_geri_aliyor(self):
+    def test_restarted_server_gets_its_own_keys_back(self):
         leader = self.wait_leader()
         self.write([f"k{i}" for i in range(N_KEYS)])
         victim = next(p for p in self.ports if p != leader)
@@ -245,7 +245,7 @@ class TestSelfHealing(HealingClusterBase):
         for k in own:
             self.assertEqual(self.ask(victim, f"GET {k}"), f"VALUE {self.expected[k]}", k)
 
-    def test_onarimdan_sonra_ikinci_ariza_veri_kaybetmiyor(self):
+    def test_second_failure_after_repair_loses_no_data(self):
         leader = self.wait_leader()
         self.write([f"k{i}" for i in range(N_KEYS)])
         first = next(p for p in self.ports if p != leader)
@@ -257,7 +257,7 @@ class TestSelfHealing(HealingClusterBase):
         lost = [k for k, v in self.expected.items() if self.ask(last, f"GET {k}") != f"VALUE {v}"]
         self.assertEqual(lost, [], "Level 4 lost these keys; Level 5 must not")
 
-    def test_kaos_10_tur(self):
+    def test_chaos_10_rounds(self):
         rng = random.Random(int(os.environ.get("CHAOS_SEED", "5")))
         self.wait_leader()
         self.write([f"k{i}" for i in range(100)])
@@ -283,12 +283,12 @@ class TestSelfHealing(HealingClusterBase):
         print("\n  chaos: " + ", ".join(log))
 
 
-class TestOhneSelfHealing(HealingClusterBase):
+class TestWithoutSelfHealing(HealingClusterBase):
     """Same cluster without "self_healing": exactly Level 4 (rule 2 of the plan)."""
 
     SELF_HEALING = False
 
-    def test_ping_bilinmiyor_ve_onarim_yok(self):
+    def test_ping_unknown_and_no_repair(self):
         for p in self.ports:
             self.assertEqual(self.ask(p, f"PING {p}"), ERR_UNKNOWN)
             self.assertEqual(self.ask(p, "LEADER"), ERR_UNKNOWN)

@@ -1,16 +1,16 @@
 """
-Ağ üzerinden eşzamanlılık / yük testi (Seviye 1'in asıl kanıtı).
+Concurrency / load test over the network (the real evidence for Level 1).
 
-Her tekrarda temiz bir sunucu ayrı bir süreç olarak başlatılır, böylece depo boştur.
+For every repetition a clean server is started as a separate process, so the store is empty.
 
-  Test A (kapasite yarışı): 300 client aynı anda farklı yeni key ekler.
-                            Beklenen: tam 256 OK, 44 ERR FULL, STATS 256.
-  Test B (aynı key):        50 client aynı key'e farklı value yazar.
-                            Beklenen: 50 OK, STATS 1, GET yazılan değerlerden biri.
+  Test A (capacity race): 300 clients insert different new keys at the same time.
+                          Expected: exactly 256 OK, 44 ERR FULL, STATS 256.
+  Test B (same key):      50 clients write different values to the same key.
+                          Expected: 50 OK, STATS 1, GET returns one of the written values.
 
-Çalıştırma (depo kökünden; sunucuyu elle başlatmaya gerek yok):
+Run (from the repository root; no need to start a server by hand):
     python -m tests.load_test
-    python -m tests.load_test --tekrar 20 --port 5100
+    python -m tests.load_test --repeat 20 --port 5100
 """
 
 import argparse
@@ -23,18 +23,18 @@ from client.client import KVClient, KVError
 from common.protocol import ERR_FULL, MAX_KEYS, RESP_OK
 
 HOST = "127.0.0.1"
-CLIENT_TIMEOUT = 15.0     # yük altında cevap gecikebilir; normal 3 sn yerine geniş tutulur
+CLIENT_TIMEOUT = 15.0     # answers may be delayed under load; kept wider than the normal 3 s
 
 
-def sunucu_baslat(port):
-    """Sunucuyu ayrı bir süreç olarak başlatır ve bağlantı kabul edene kadar bekler."""
+def start_server(port):
+    """Starts the server as a separate process and waits until it accepts connections."""
     proc = subprocess.Popen(
         [sys.executable, "-m", "server.server", "--port", str(port)],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-    for _ in range(50):                       # en fazla ~5 sn bekle
+    for _ in range(50):                       # wait at most ~5 s
         if proc.poll() is not None:
-            raise RuntimeError(f"Sunucu başlamadı (port {port} dolu olabilir)")
+            raise RuntimeError(f"Server did not start (port {port} may be in use)")
         try:
             with KVClient(HOST, port, timeout=1.0) as c:
                 c.send_command("STATS")
@@ -42,10 +42,10 @@ def sunucu_baslat(port):
         except KVError:
             time.sleep(0.1)
     proc.kill()
-    raise RuntimeError(f"Sunucu {port} portunda 5 sn içinde hazır olmadı")
+    raise RuntimeError(f"Server on port {port} was not ready within 5 s")
 
 
-def sunucu_durdur(proc):
+def stop_server(proc):
     proc.terminate()
     try:
         proc.wait(timeout=5)
@@ -53,99 +53,99 @@ def sunucu_durdur(proc):
         proc.kill()
 
 
-def es_zamanli_gonder(port, komutlar):
-    """Her komut için bir client açar; hepsi bağlandıktan sonra komutları AYNI ANDA gönderir.
+def send_concurrently(port, commands):
+    """Opens one client per command; once all are connected, sends the commands AT THE SAME TIME.
 
-    Dönüş: (cevap listesi, bağlantı yeniden deneme sayısı)
-    Bariyer olmadan thread'ler sırayla çalışır ve yarış neredeyse hiç oluşmaz.
+    Returns: (list of answers, number of connection retries)
+    Without the barrier the threads would run one after another and there would hardly be a race.
     """
-    n = len(komutlar)
-    bariyer = threading.Barrier(n)
-    cevaplar = [None] * n
-    yeniden = [0] * n
+    n = len(commands)
+    barrier = threading.Barrier(n)
+    answers = [None] * n
+    retries = [0] * n
 
-    def calis(i):
+    def worker(i):
         c = KVClient(HOST, port, timeout=CLIENT_TIMEOUT)
         try:
-            # Bağlantı reddedilirse kısa bekleyip tekrar dene (dinleme kuyruğu dolmuş olabilir)
-            for deneme in range(4):
+            # If the connection is refused, wait briefly and retry (the listen queue may be full)
+            for attempt in range(4):
                 try:
                     c.connect()
                     break
                 except KVError:
-                    if deneme == 3:
+                    if attempt == 3:
                         raise
-                    yeniden[i] += 1
+                    retries[i] += 1
                     time.sleep(0.05)
-            bariyer.wait(timeout=30)          # herkes bağlanana kadar bekle
-            cevaplar[i] = c.send_command(komutlar[i])
+            barrier.wait(timeout=30)          # wait until everyone is connected
+            answers[i] = c.send_command(commands[i])
         except threading.BrokenBarrierError:
-            cevaplar[i] = "HATA bariyer"
+            answers[i] = "ERROR barrier"
         except KVError as e:
-            cevaplar[i] = f"HATA {e}"
-            bariyer.abort()                   # diğerleri sonsuza kadar beklemesin
+            answers[i] = f"ERROR {e}"
+            barrier.abort()                   # so that the others do not wait forever
         finally:
             c.close()
 
-    threadler = [threading.Thread(target=calis, args=(i,)) for i in range(n)]
-    for t in threadler:
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
+    for t in threads:
         t.start()
-    for t in threadler:
+    for t in threads:
         t.join()
-    return cevaplar, sum(yeniden)
+    return answers, sum(retries)
 
 
-def test_a(port, tekrar, n=300):
-    # Key deseni 8 karakter: r07_k123 (16 karakter sınırının altında)
-    komutlar = [f"SET r{tekrar:02d}_k{i:03d} v{i}" for i in range(n)]
+def test_a(port, rep, n=300):
+    # Key pattern with 8 characters: r07_k123 (below the 16-character limit)
+    commands = [f"SET r{rep:02d}_k{i:03d} v{i}" for i in range(n)]
     t0 = time.perf_counter()
-    cevaplar, yeniden = es_zamanli_gonder(port, komutlar)
+    answers, retries = send_concurrently(port, commands)
     sure = time.perf_counter() - t0
 
-    ok = cevaplar.count(RESP_OK)
-    full = cevaplar.count(ERR_FULL)
-    diger = n - ok - full
+    ok = answers.count(RESP_OK)
+    full = answers.count(ERR_FULL)
+    other = n - ok - full
     with KVClient(HOST, port) as c:
         stats = c.send_command("STATS")
-    gecti = (ok == MAX_KEYS and full == n - MAX_KEYS and diger == 0 and stats == f"STATS {MAX_KEYS}")
-    return gecti, f"OK={ok:3d} FULL={full:3d} diger={diger} {stats:9s} yeniden={yeniden} {sure:5.2f}s"
+    passed = (ok == MAX_KEYS and full == n - MAX_KEYS and other == 0 and stats == f"STATS {MAX_KEYS}")
+    return passed, f"OK={ok:3d} FULL={full:3d} other={other} {stats:9s} retries={retries} {sure:5.2f}s"
 
 
 def test_b(port, n=50):
-    degerler = [f"deger_{i}" for i in range(n)]
-    cevaplar, yeniden = es_zamanli_gonder(port, [f"SET ortak {d}" for d in degerler])
-    ok = cevaplar.count(RESP_OK)
+    written_values = [f"value_{i}" for i in range(n)]
+    answers, retries = send_concurrently(port, [f"SET shared {d}" for d in written_values])
+    ok = answers.count(RESP_OK)
     with KVClient(HOST, port) as c:
         stats = c.send_command("STATS")
-        get = c.send_command("GET ortak")
-    gecerli_deger = get.startswith("VALUE ") and get[len("VALUE "):] in degerler
-    gecti = (ok == n and stats == "STATS 1" and gecerli_deger)
-    return gecti, f"OK={ok:2d}/{n} {stats} {get}"
+        get = c.send_command("GET shared")
+    valid_value = get.startswith("VALUE ") and get[len("VALUE "):] in written_values
+    passed = (ok == n and stats == "STATS 1" and valid_value)
+    return passed, f"OK={ok:2d}/{n} {stats} {get}"
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Eşzamanlılık / yük testi")
-    parser.add_argument("--tekrar", type=int, default=20, help="tekrar sayısı (varsayılan: 20)")
-    parser.add_argument("--port", type=int, default=5100, help="ilk port; her sunucu bir sonrakini kullanır")
+    parser = argparse.ArgumentParser(description="Concurrency / load test")
+    parser.add_argument("--repeat", type=int, default=20, help="number of repetitions (default: 20)")
+    parser.add_argument("--port", type=int, default=5100, help="first port; every server uses the next one")
     args = parser.parse_args()
 
-    basarisiz = 0
-    for testadi, port_kaydir in (("A", 0), ("B", args.tekrar)):
-        print(f"\nTest {testadi}:")
-        for tekrar in range(1, args.tekrar + 1):
-            port = args.port + port_kaydir + tekrar - 1
-            proc = sunucu_baslat(port)
+    failed = 0
+    for test_name, port_shift in (("A", 0), ("B", args.repeat)):
+        print(f"\nTest {test_name}:")
+        for rep in range(1, args.repeat + 1):
+            port = args.port + port_shift + rep - 1
+            proc = start_server(port)
             try:
-                gecti, ozet = test_a(port, tekrar) if testadi == "A" else test_b(port)
+                passed, summary = test_a(port, rep) if test_name == "A" else test_b(port)
             finally:
-                sunucu_durdur(proc)
-            if not gecti:
-                basarisiz += 1
-            print(f"  {tekrar:2d}  {'GECTI ' if gecti else 'KALDI '} {ozet}")
+                stop_server(proc)
+            if not passed:
+                failed += 1
+            print(f"  {rep:2d}  {'PASSED' if passed else 'FAILED'} {summary}")
 
-    toplam = 2 * args.tekrar
-    print(f"\nSonuç: {toplam - basarisiz}/{toplam} geçti")
-    raise SystemExit(1 if basarisiz else 0)
+    total = 2 * args.repeat
+    print(f"\nResult: {total - failed}/{total} passed")
+    raise SystemExit(1 if failed else 0)
 
 
 if __name__ == "__main__":

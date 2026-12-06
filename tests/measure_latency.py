@@ -1,32 +1,33 @@
 """
-Gecikme ölçümü: replikasyonun SET süresine etkisi (Level 2, rapor bölüm 5).
+Latency measurement: the effect of replication on the SET time (Level 2, report section 5).
 
-Üç düzen ölçülür; her biri için yeni bir küme başlatılır:
-    1 kopya  tek sunucu, rolsüz (Level 1 davranışı, replikasyon yok)
-    2 kopya  primary + 1 backup
-    3 kopya  primary + 2 backup
+Three layouts are measured; a new cluster is started for each:
+    1 copy    a single server without a role (Level 1 behaviour, no replication)
+    2 copies  primary + 1 backup
+    3 copies  primary + 2 backups
 
-Tek bir client, tek bir bağlantı üzerinden SET'leri SIRAYLA gönderir ve her birinin
-gidiş-dönüş süresini ölçer. Replikasyon senkron olduğu için primary, OK'yi ancak
-backup'lar REPL'e cevap verdikten sonra döner; fark doğrudan bu süreye yansır.
+A single client sends SETs ONE AFTER ANOTHER over a single connection and measures the round-trip
+time of each. Since replication is synchronous, the primary returns OK only after the backups have
+answered the REPL; the difference shows up directly in this time.
 
-Çalıştırma (depo kökünden):
+Run (from the repository root):
     python -m tests.measure_latency
     python -m tests.measure_latency --n 2000 --value-size 4080 --repeat 3
-    python -m tests.measure_latency --csv sonuc.csv
+    python -m tests.measure_latency --csv result.csv
 
-Sonuçlar makineye ve işletim sistemine bağlıdır; rapora yazarken ölçümün yapıldığı
-sistem (çıktının başında yazar) de belirtilmeli.
+The results depend on the machine and the operating system; when writing the report, also state
+the system the measurement was made on (printed at the start of the output).
 
-Level 4 modu (--level 4, plan bölüm 6 Aşama C):
+Level 4 mode (--level 4, plan section 6, stage C):
     python -m tests.measure_latency --level 4
     python -m tests.measure_latency --level 4 --n 500 --down-n 20 --csv level4.csv
 
-Üç sunuculu bir sharding kümesinde replicas = 1 (Level 3) ve replicas = 2 (Level 4) için SET ve
-GET gecikmesi ölçülür. replicas = 2'de ayrıca bir sunucu kapatılır ve SAHİBİ kapalı olan key'lerin
-GET süresi ölçülür: bu, failover'ın bedelidir (client önce sahibi dener, bağlanamayınca yedeğe gider).
-Windows reddedilen bir bağlantıyı yaklaşık 2 sn bekletir (Level 2'de ölçüldü); bu yüzden
---down-n küçük tutulur ve bu satır tabloda ayrıca yorumlanmalıdır (plan bölüm 11).
+In a sharding cluster with three servers, the SET and GET latency is measured for replicas = 1
+(Level 3) and replicas = 2 (Level 4). With replicas = 2, one server is also stopped and the GET time
+of keys whose OWNER is down is measured: this is the cost of failover (the client tries the owner
+first and goes to the backup when it cannot connect). Windows makes a refused connection wait about
+2 s (measured in Level 2); so --down-n is kept small and this row must be interpreted separately in
+the table (plan section 11).
 """
 
 import argparse
@@ -46,11 +47,11 @@ from common.ring import make_owners, node_id
 from scripts.start_cluster import start_cluster, stop_cluster
 
 HOST = "127.0.0.1"
-KEY_POOL = 200      # key'ler bu havuzda döner (256 sınırının altında); sonrakiler güncellemedir
+KEY_POOL = 200      # the keys cycle through this pool (below the 256 limit); later ones are updates
 
 
 def free_ports(n):
-    """İşletim sisteminden n tane boş port alır (açık bir kümeyle çakışmasın)."""
+    """Gets n free ports from the operating system (so as not to clash with a running cluster)."""
     socks, ports = [], []
     for _ in range(n):
         s = socket.socket()
@@ -63,7 +64,7 @@ def free_ports(n):
 
 
 def build_servers(copies):
-    """copies=1: tek rolsüz sunucu; copies>=2: 1 primary + (copies-1) backup."""
+    """copies=1: a single server without a role; copies>=2: 1 primary + (copies-1) backups."""
     ports = free_ports(copies)
     if copies == 1:
         return [{"host": HOST, "port": ports[0]}], False
@@ -73,10 +74,10 @@ def build_servers(copies):
 
 
 def measure(port, n, warmup, value):
-    """Aynı bağlantı üzerinden warmup + n SET gönderir; ölçülen n sürenin listesini (ms) döndürür.
+    """Sends warmup + n SETs over the same connection; returns the list of the n measured times (ms).
 
-    Isınma (warmup) SET'leri ölçülmez: ilk istekler bağlantı kurulumu, Python'un
-    ilk çağrıları ve backup bağlantılarının tembel açılması yüzünden yavaştır.
+    The warmup SETs are not measured: the first requests are slow because of connection set-up,
+    Python's first calls and the lazy opening of the backup connections.
     """
     times = []
     with KVClient(HOST, port, timeout=10) as c:
@@ -86,14 +87,14 @@ def measure(port, n, warmup, value):
             response = c.send_command(line)
             dt = (time.perf_counter() - t0) * 1000.0
             if response != RESP_OK:
-                raise RuntimeError(f"beklenmeyen cevap: {response!r}")
+                raise RuntimeError(f"unexpected answer: {response!r}")
             if i >= warmup:
                 times.append(dt)
     return times
 
 
 def summarize(times):
-    """Ortalama, medyan, p95, en küçük ve en büyük (ms)."""
+    """Mean, median, p95, min and max (ms)."""
     s = sorted(times)
     p95 = s[min(len(s) - 1, int(round(0.95 * len(s))) - 1)]
     return {
@@ -106,14 +107,14 @@ def summarize(times):
 
 
 # ---------------------------------------------------------------------------
-# Level 4 modu: sharding kümesinde replicas 1 ve 2, ve sahip kapalıyken GET
+# Level 4 mode: replicas 1 and 2 in a sharding cluster, and GET while the owner is down
 # ---------------------------------------------------------------------------
 
 LEVEL4_SERVERS = 3
 
 
 def write_level4_config(path, servers, replicas):
-    """Geçici bir sharding dosyası yazar. Sunucular replicas değerini bu dosyadan okur (plan 3.6)."""
+    """Writes a temporary sharding file. The servers read the replicas value from this file (plan 3.6)."""
     data = {"placement": "ring", "vnodes": 50, "replicas": replicas,
             "servers": [{"host": s["host"], "port": s["port"]} for s in servers]}
     with open(path, "w", encoding="utf-8") as f:
@@ -121,20 +122,21 @@ def write_level4_config(path, servers, replicas):
 
 
 def timed(client, line, expected):
-    """Tek bir komutun gidiş-dönüş süresi (ms). Beklenmeyen cevapta hata: yanlış ölçümü sessizce yazmayalım."""
+    """Round-trip time (ms) of a single command. Error on an unexpected answer: do not silently record a wrong measurement."""
     t0 = time.perf_counter()
     response = client.send_command(line)
     dt = (time.perf_counter() - t0) * 1000.0
     if response != expected:
-        raise RuntimeError(f"{line[:30]!r}: beklenmeyen cevap {response!r} (beklenen {expected!r})")
+        raise RuntimeError(f"{line[:30]!r}: unexpected answer {response!r} (expected {expected!r})")
     return dt
 
 
 def measure_level4_cluster(replicas, args, value):
-    """Bir küme başlatır; {"set": [...], "get": [...], "get_owner_down": [...]} süre listelerini (ms) döndürür.
+    """Starts a cluster; returns the time lists (ms) {"set": [...], "get": [...], "get_owner_down": [...]}.
 
-    SET ve GET aynı ShardedClient ile, sahipler AÇIKKEN ölçülür (normal durum). replicas >= 2 ise
-    sonra ilk sunucu kapatılır ve yalnızca sahibi o sunucu olan key'ler için GET ölçülür.
+    SET and GET are measured with the same ShardedClient while the owners are UP (the normal case).
+    With replicas >= 2, the first server is then stopped and GET is measured only for keys owned by
+    that server.
     """
     servers = [{"host": HOST, "port": p} for p in free_ports(LEVEL4_SERVERS)]
     keys = [f"k{i:03d}" for i in range(KEY_POOL)]
@@ -145,7 +147,7 @@ def measure_level4_cluster(replicas, args, value):
         running = start_cluster(servers, replication=False, quiet=True, cluster_file=path)
         try:
             with ShardedClient(servers, replicas=replicas, timeout=10) as c:
-                for i in range(args.warmup + args.n):             # ısınma SET'leri ölçülmez (bkz. measure)
+                for i in range(args.warmup + args.n):             # the warmup SETs are not measured (see measure)
                     dt = timed(c, f"SET {keys[i % KEY_POOL]} {value}", RESP_OK)
                     if i >= args.warmup:
                         result["set"].append(dt)
@@ -163,9 +165,9 @@ def measure_level4_cluster(replicas, args, value):
                     for i in range(args.down_n):
                         result["get_owner_down"].append(timed(c, f"GET {victim_keys[i % len(victim_keys)]}",
                                                               f"VALUE {value}"))
-                    # Doğru kopyanın cevap verdiğini doğrula: failover gerçekten yedeğe gitti mi?
+                    # Check that the right copy answered: did the failover really go to the backup?
                     if c.last_server() == victim:
-                        raise RuntimeError("sahip kapalı ama cevabı o vermiş görünüyor")
+                        raise RuntimeError("the owner is down but it seems to have answered")
         finally:
             stop_cluster(running)
     return result
@@ -179,11 +181,11 @@ def run_level4(args, value):
             for op, values in times.items():
                 if values:
                     rows.append({"replicas": replicas, "op": op, "repeat": rep, **summarize(values)})
-            print(f"  replicas {replicas}, tekrar {rep}: SET medyan {statistics.median(times['set']):.3f} ms, "
+            print(f"  replicas {replicas}, repetition {rep}: SET median {statistics.median(times['set']):.3f} ms, "
                   f"GET medyan {statistics.median(times['get']):.3f} ms", file=sys.stderr)
 
-    labels = {"set": "SET", "get": "GET", "get_owner_down": "GET, sahip kapalı (failover)"}
-    print("\n| replicas | İşlem | Ortalama (ms) | Medyan (ms) | p95 (ms) | Min (ms) | Max (ms) |")
+    labels = {"set": "SET", "get": "GET", "get_owner_down": "GET, owner down (failover)"}
+    print("\n| replicas | Operation | Mean (ms) | Median (ms) | p95 (ms) | Min (ms) | Max (ms) |")
     print("|---|---|---|---|---|---|---|")
     for replicas in (1, 2):
         for op in ("set", "get", "get_owner_down"):
@@ -193,8 +195,8 @@ def run_level4(args, value):
             agg = {k: statistics.median(r[k] for r in group) for k in ("mean", "median", "p95", "min", "max")}
             print(f"| {replicas} | {labels[op]} | {agg['mean']:.3f} | {agg['median']:.3f} | {agg['p95']:.3f} | "
                   f"{agg['min']:.3f} | {agg['max']:.3f} |")
-    print(f"\nSET (replicas 2) senkron REPL içerir; GET her zaman tek kopyadan okur (R = 1).")
-    print(f"'Sahip kapalı' satırı {args.down_n} ölçümdür; Windows'ta reddedilen bağlantı ~2 sn sürer.")
+    print(f"\nSET (replicas 2) includes the synchronous REPL; GET always reads from one copy (R = 1).")
+    print(f"The 'owner down' row has {args.down_n} measurements; on Windows a refused connection takes ~2 s.")
 
     if args.csv:
         with open(args.csv, "w", newline="", encoding="utf-8") as f:
@@ -205,32 +207,32 @@ def run_level4(args, value):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="SET gecikmesini 1, 2 ve 3 kopyayla ölçer")
-    parser.add_argument("--n", type=int, default=1000, help="düzen başına ölçülen SET sayısı (varsayılan 1000)")
-    parser.add_argument("--warmup", type=int, default=50, help="ölçülmeyen ısınma SET'leri (varsayılan 50)")
-    parser.add_argument("--value-size", type=int, default=100, help="value uzunluğu, karakter (varsayılan 100)")
-    parser.add_argument("--repeat", type=int, default=1, help="her düzen kaç kez ölçülsün (yeni kümeyle)")
-    parser.add_argument("--csv", default=None, help="ham özetleri bu CSV dosyasına da yaz")
+    parser = argparse.ArgumentParser(description="Measures the SET latency with 1, 2 and 3 copies")
+    parser.add_argument("--n", type=int, default=1000, help="number of SETs measured per layout (default 1000)")
+    parser.add_argument("--warmup", type=int, default=50, help="warmup SETs that are not measured (default 50)")
+    parser.add_argument("--value-size", type=int, default=100, help="value length in characters (default 100)")
+    parser.add_argument("--repeat", type=int, default=1, help="how many times every layout is measured (with a new cluster)")
+    parser.add_argument("--csv", default=None, help="also write the raw summaries to this CSV file")
     parser.add_argument("--level", type=int, choices=(2, 4), default=2,
-                        help="2: primary-backup, 1/2/3 kopya (varsayılan); 4: sharding, replicas 1 ve 2 + failover")
+                        help="2: primary-backup, 1/2/3 copies (default); 4: sharding, replicas 1 and 2 + failover")
     parser.add_argument("--down-n", type=int, default=20,
-                        help="Level 4: sahip kapalıyken ölçülen GET sayısı (varsayılan 20; Windows'ta her biri ~2 sn)")
+                        help="Level 4: number of GETs measured while the owner is down (default 20; ~2 s each on Windows)")
     args = parser.parse_args()
     if KEY_POOL > MAX_KEYS:
-        raise SystemExit("KEY_POOL 256'yı aşmamalı")
+        raise SystemExit("KEY_POOL must not exceed 256")
     if args.n < 1 or args.warmup < 0 or args.repeat < 1 or args.down_n < 1:
-        parser.error("--n, --repeat ve --down-n en az 1, --warmup en az 0 olmalı")
+        parser.error("--n, --repeat and --down-n must be at least 1, --warmup at least 0")
     value = "x" * args.value_size
 
-    print(f"Sistem: {platform.system()} {platform.release()}, Python {platform.python_version()}, "
+    print(f"System: {platform.system()} {platform.release()}, Python {platform.python_version()}, "
           f"{platform.machine()}")
     if args.level == 4:
-        print(f"Level 4: {LEVEL4_SERVERS} sunucu, işlem başına {args.n} ölçüm (+{args.warmup} ısınma), "
-              f"value {args.value_size} karakter, {args.repeat} tekrar\n")
+        print(f"Level 4: {LEVEL4_SERVERS} servers, {args.n} measurements per operation (+{args.warmup} warmup), "
+              f"value {args.value_size} characters, {args.repeat} repetitions\n")
         run_level4(args, value)
         return
-    print(f"Düzen başına {args.n} SET (+{args.warmup} ısınma), value {args.value_size} karakter, "
-          f"{args.repeat} tekrar\n")
+    print(f"{args.n} SETs per layout (+{args.warmup} warmup), value {args.value_size} characters, "
+          f"{args.repeat} repetitions\n")
 
     rows = []
     for copies in (1, 2, 3):
@@ -243,11 +245,11 @@ def main():
                 stop_cluster(running)
             stats = summarize(times)
             rows.append({"copies": copies, "repeat": rep, **stats})
-            print(f"  {copies} kopya, tekrar {rep}: ortalama {stats['mean']:.3f} ms, "
+            print(f"  {copies} copies, repetition {rep}: mean {stats['mean']:.3f} ms, "
                   f"medyan {stats['median']:.3f} ms", file=sys.stderr)
 
-    # Tekrarlar varsa düzen başına medyanların medyanı alınır (tek bir yavaş çalıştırma sonucu bozmasın)
-    print("\n| Kopya | Ortalama (ms) | Medyan (ms) | p95 (ms) | Min (ms) | Max (ms) | Medyan / 1 kopya |")
+    # With repetitions, the median of the medians is taken per layout (so that one slow run does not spoil the result)
+    print("\n| Copies | Mean (ms) | Median (ms) | p95 (ms) | Min (ms) | Max (ms) | Median / 1 copy |")
     print("|---|---|---|---|---|---|---|")
     base = None
     for copies in (1, 2, 3):

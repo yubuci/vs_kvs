@@ -1,11 +1,11 @@
 """
-Self-repair time and capacity limit (Level 5, Öğrenci3; plan section 7).
+Self-repair time and capacity limit (Level 5; plan section 7).
 
 Part 1, repair time: three real servers with self-healing, 200 keys. One server is killed (a
 crash: the process ends at once). Measured from the kill:
 
     detection   first survivor whose FailureDetector logs "<victim> down"
-    election    only when the leader was killed: a survivor logs "leader oldum" (new leader)
+    election    only when the leader was killed: a survivor logs "became leader" (new leader)
     view        first survivor that applies a view without the victim
     repaired    the last survivor logs "repair done" for that view
     two copies  from OUTSIDE: every key that lived on the victim is readable (VALUE) on BOTH
@@ -25,7 +25,7 @@ server killed. The two survivors would each need 300 keys but stop at 256: the r
 one copy (counted as "full" in the repair, expected 2 x 44 = 88 REPLs refused).
 
 Timestamps: the servers log time.time() (t=...), the script uses time.time(); same clock because
-everything runs on one machine. "leader oldum" has no t=, its arrival time on the pipe is used.
+everything runs on one machine. "became leader" has no t=, its arrival time on the pipe is used.
 
 Expected (plan 7): detection ~1.5-2 s, follower down -> two copies ~1.5-2.5 s, leader down ->
 new leader ~1.5-3 s, two copies ~3-5 s.
@@ -57,7 +57,7 @@ HOST = "127.0.0.1"
 VNODES = 50
 PATTERNS = {
     "down": re.compile(r"failure detector: [\d.]+:(\d+) down \(t=([\d.]+)\)"),
-    "leader": re.compile(r"term (\d+): leader oldum"),
+    "leader": re.compile(r"term (\d+): became leader"),
     "view": re.compile(r"view (\d+) applied: \[([\d, ]*)\].*\(t=([\d.]+)\)"),
     "repair": re.compile(r"repair done for view (\d+): sent (\d+), full (\d+), down (\d+) .*\(t=([\d.]+)\)"),
 }

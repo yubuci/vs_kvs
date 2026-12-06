@@ -1,7 +1,7 @@
 """Unit tests for server/heartbeat.py (Level 5, failure detector).
 
 Two kinds of tests:
-- TestZaehlung drives _record() by hand: the counting rules without threads or timing.
+- TestCounting drives _record() by hand: the counting rules without threads or timing.
 - The other classes use fake peers: small in-process TCP servers that answer PING with PONG,
   stay silent, answer something else, or are switched off. The intervals are short
   (0.05-0.1 s) so the whole file runs in a few seconds; the time bounds are generous
@@ -116,7 +116,7 @@ def make_detector(peers, rec, my_port=4999, misses=3):
     return det
 
 
-class TestZaehlung(unittest.TestCase):
+class TestCounting(unittest.TestCase):
     """The counting rules, driven by hand (no threads, no network)."""
 
     def setUp(self):
@@ -124,12 +124,12 @@ class TestZaehlung(unittest.TestCase):
         self.peer = (HOST, 6001)
         self.det = FailureDetector(5000, [self.peer], self.rec)
 
-    def test_anfangs_alle_up(self):
+    def test_all_up_at_start(self):
         det = FailureDetector(5000, [(HOST, 6001), (HOST, 6002)], self.rec)
         self.assertEqual(det.alive(), {(HOST, 6001), (HOST, 6002)})
         self.assertIsNone(det.last_change((HOST, 6001)))
 
-    def test_drei_fehlschlaege_down_genau_einmal(self):
+    def test_three_failures_down_exactly_once(self):
         self.det._record(self.peer, False)
         self.det._record(self.peer, False)
         self.assertEqual(self.rec.calls, [])                  # 2 misses: still up
@@ -141,7 +141,7 @@ class TestZaehlung(unittest.TestCase):
         self.assertEqual(self.det.alive(), set())
         self.assertIsNotNone(self.det.last_change(self.peer))
 
-    def test_eine_antwort_setzt_zaehler_zurueck(self):
+    def test_one_answer_resets_the_counter(self):
         for _ in range(2):
             self.det._record(self.peer, False)
         self.det._record(self.peer, True)                     # counter back to 0
@@ -150,7 +150,7 @@ class TestZaehlung(unittest.TestCase):
         self.assertEqual(self.rec.calls, [])
         self.assertEqual(self.det.alive(), {self.peer})
 
-    def test_wieder_up_genau_einmal(self):
+    def test_up_again_exactly_once(self):
         for _ in range(3):
             self.det._record(self.peer, False)
         self.det._record(self.peer, True)
@@ -158,12 +158,12 @@ class TestZaehlung(unittest.TestCase):
         self.assertEqual([up for _, up, _ in self.rec.calls], [False, True])
         self.assertEqual(self.det.alive(), {self.peer})
 
-    def test_misses_einstellbar(self):
+    def test_misses_configurable(self):
         det = FailureDetector(5000, [self.peer], self.rec, misses=1)
         det._record(self.peer, False)
         self.assertEqual([up for _, up, _ in self.rec.calls], [False])
 
-    def test_fehlerhafter_callback_stoert_nicht(self):
+    def test_faulty_callback_does_not_disturb(self):
         def boom(peer, up):
             raise RuntimeError("callback failed")
         det = FailureDetector(5000, [self.peer], boom)
@@ -172,13 +172,13 @@ class TestZaehlung(unittest.TestCase):
                 det._record(self.peer, False)
         self.assertEqual(det.alive(), set())                  # the state change still happened
 
-    def test_ungueltige_parameter(self):
+    def test_invalid_parameter_values(self):
         for kwargs in ({"interval": 0}, {"timeout": 0}, {"misses": 0}):
             with self.assertRaises(ValueError):
                 FailureDetector(5000, [self.peer], self.rec, **kwargs)
 
 
-class TestMitEchtenVerbindungen(unittest.TestCase):
+class TestWithRealConnections(unittest.TestCase):
     """Real threads and sockets against fake peers."""
 
     def start(self, peers, **kwargs):
@@ -190,7 +190,7 @@ class TestMitEchtenVerbindungen(unittest.TestCase):
             self.addCleanup(p.off)
         return det, rec
 
-    def test_antwortender_peer_bleibt_up(self):
+    def test_answering_peer_stays_up(self):
         peer = FakePeer()
         det, rec = self.start([peer])
         time.sleep(20 * INTERVAL)
@@ -201,7 +201,7 @@ class TestMitEchtenVerbindungen(unittest.TestCase):
         self.assertGreaterEqual(len(lines), 10)               # it really PINGed, about every interval
         self.assertEqual(set(lines), {"PING 4999"})           # format: PING <my_port>
 
-    def test_schweigender_peer_wird_down(self):
+    def test_silent_peer_goes_down(self):
         peer = FakePeer()
         det, rec = self.start([peer])
         time.sleep(3 * INTERVAL)
@@ -216,7 +216,7 @@ class TestMitEchtenVerbindungen(unittest.TestCase):
         time.sleep(5 * INTERVAL)
         self.assertEqual(len(rec.calls), 1)                   # on_change only on a CHANGE
 
-    def test_abgestuerzter_peer_wird_down_und_wieder_up(self):
+    def test_crashed_peer_goes_down_and_up_again(self):
         peer = FakePeer()
         det, rec = self.start([peer])
         time.sleep(3 * INTERVAL)
@@ -230,13 +230,13 @@ class TestMitEchtenVerbindungen(unittest.TestCase):
         time.sleep(5 * INTERVAL)
         self.assertEqual(len(rec.calls), 2)
 
-    def test_andere_antwort_zaehlt_als_fehlschlag(self):
+    def test_other_answer_counts_as_failure(self):
         peer = FakePeer(answer="ERR UNKNOWN")                 # a Level 4 server answers PING like this
         det, rec = self.start([peer])
         self.assertTrue(rec.wait_for(1))
         self.assertEqual(rec.calls[0][1], False)
 
-    def test_peers_unabhaengig(self):
+    def test_peers_independent(self):
         good, silent = FakePeer(), FakePeer(answer=None)
         det, rec = self.start([good, silent])
         self.assertTrue(rec.wait_for(1))
@@ -248,7 +248,7 @@ class TestMitEchtenVerbindungen(unittest.TestCase):
         # the silent peer's timeouts did not slow down the PINGs to the good one
         self.assertGreaterEqual(pings, 6)
 
-    def test_stop_beendet_threads(self):
+    def test_stop_ends_threads(self):
         peer = FakePeer()
         self.addCleanup(peer.off)
         det = make_detector([peer], Recorder())
