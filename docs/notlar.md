@@ -894,3 +894,9 @@ görünüşü (Level 2: test süresi, Level 4: çöküş sonrası ilk yazma, Lev
   Rapor 5.x için Linux ve Windows yan yana.
 - Rapor notu: Raft'ın seçim kısmı, "en büyük term" kuralı (client'ta), tahmin ile ölçümün karşılaştırması
   (yine "önce tahmin, sonra ölçüm"; bu sefer tahmin gerçek seçim kodunu sahte saatle çalıştırarak yapıldı).
+
+**Level 5 kapanış (06.12)**
+- `level5-election` main'e alındı (paralel VOTE/LEAD, demo düzeltmesi, Windows ölçümleri). `v4` etiketi de kondu.
+- main'de Windows 11'de tam test turu: **577 test, 504 sn, OK.** Aradaki "marked behind", "VIEW ... None",
+  "not a known peer" satırları hata değil: testlerin bilerek ulaşılamaz/dolu sunucu kurduğu durumların logları.
+- Kalan: ekip onayıyla `v5` etiketi (en geç 09.12), raporun Level 5 bölümleri.
