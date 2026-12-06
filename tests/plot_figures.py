@@ -1,6 +1,6 @@
 """
 Rapor grafikleri (Almanca etiketler): Level 2 gecikme, Level 3 yer değiştirme, dağılım,
-ilk ERR FULL (Level 3 ve 4), Level 4 erişilebilirlik.
+ilk ERR FULL (Level 3 ve 4), Level 4 erişilebilirlik, Level 5 kendini onarma (zaman çizelgesi).
 
 Sistemin kendisi dış kütüphane kullanmaz; bu betik YALNIZCA rapor için matplotlib ister:
     pip install matplotlib
@@ -13,6 +13,7 @@ olduğu için Windows ölçümünden sabit değer olarak alınır (notlar.md, 20
 Çalıştırma (depo kökünden):
     python -m tests.plot_figures                 # docs/figures/ altına PNG + PDF
     python -m tests.plot_figures --out baska_klasor
+    python -m tests.plot_figures --repair-csv docs/messung_selbstheilung.csv   # Level 5 verisi
 """
 
 import argparse
@@ -259,9 +260,81 @@ def fig_latency(out):
     save(fig, out, "abb_latenz")
 
 
+# --- Abbildung: Selbstheilung (Level 5), Zeitleiste vom Absturz bis zu 2 Kopien ---------------
+
+def load_repair_rows(path):
+    """Zeilen von tests/measure_repair.py --csv; leere Felder (z. B. keine Wahl) -> None."""
+    import csv
+    with open(path, encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    for r in rows:
+        for k in ("detection", "election", "view", "repaired", "two_copies"):
+            r[k] = float(r[k]) if r.get(k) not in (None, "") else None
+    return rows
+
+
+def fig_selbstheilung(out, csv_path):
+    """Zeitleiste je Szenario: Absturz (0) -> Erkennung -> (Wahl) -> View -> 2 Kopien.
+
+    Punkt = Median, Linie = Min-Max der Wiederholungen. Daten: measure_repair.py --csv.
+    """
+    if not os.path.exists(csv_path):
+        print(f"  abb_selbstheilung übersprungen: {csv_path} fehlt "
+              f"(python -m tests.measure_repair --csv {csv_path})")
+        return
+    rows = load_repair_rows(csv_path)
+    steps = [("detection", "Erkennung"), ("election", "neuer Leader"), ("view", "neue View"),
+             ("two_copies", "alle Keys in 2 Kopien")]
+    scenarios = [("follower", "Nicht-Leader fällt aus"), ("leader", "Leader fällt aus")]
+    colors = {"detection": INK_2, "election": SERIES_2, "view": SERIES_1, "two_copies": INK}
+    fig, ax = plt.subplots(figsize=(6.4, 2.9))
+    for y, (kind, label) in enumerate(reversed(scenarios)):
+        part = [r for r in rows if r["kind"] == kind]
+        if not part:
+            continue
+        ax.plot([0, max(r["two_copies"] for r in part)], [y, y], color=GRID, linewidth=6,
+                solid_capstyle="butt", zorder=1)
+        for i, (field, name) in enumerate(steps):
+            values = [r[field] for r in part if r[field] is not None]
+            if not values:
+                continue
+            med = statistics.median(values)
+            ax.plot([min(values), max(values)], [y, y], color=colors[field], linewidth=1.4, zorder=2)
+            # Wahl und View fallen fast zusammen: Raute (groß) unter dem Kreis bleibt sichtbar
+            marker, size = ("D", 10) if field == "election" else ("o", 7)
+            ax.plot(med, y, marker, color=colors[field], markersize=size, zorder=3 + i,
+                    label=name if y == 1 or kind == "leader" else None)
+            ax.text(med, y + (0.22 if i % 2 == 0 else -0.30), de_num(med, 2), ha="center",
+                    va="bottom" if i % 2 == 0 else "top", fontsize=8, color=colors[field])
+        ax.text(-0.05, y, label, ha="right", va="center", fontsize=9, color=INK)
+    ax.plot(0, 0.5, alpha=0)
+    ax.axvline(0, color=INK_2, linewidth=0.8)
+    ax.set_yticks([])
+    ax.set_ylim(-0.7, 1.7)
+    ax.set_xlim(left=0)
+    ax.grid(axis="x", color=GRID)
+    ax.grid(axis="y", visible=False)
+    ax.spines["left"].set_visible(False)
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: de_num(v, 1)))
+    ax.set_xlabel("Sekunden nach dem Absturz")
+    ax.set_title("Selbstheilung: vom Absturz bis zu zwei Kopien", x=-0.32)
+    handles, labels = ax.get_legend_handles_labels()
+    seen = {}
+    for h, l in zip(handles, labels):
+        seen.setdefault(l, h)
+    ax.legend(seen.values(), seen.keys(), loc="upper center", bbox_to_anchor=(0.4, -0.28), ncol=4,
+              fontsize=8.5)
+    n = len(rows) // max(1, len({r["kind"] for r in rows}))
+    fig.text(0, -0.26, f"3 Server, 200 Keys, {n} Abstürze je Szenario; Punkt = Median, Linie = Min-Max.",
+             color=INK_2, fontsize=8)
+    save(fig, out, "abb_selbstheilung")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Rapor grafikleri (PNG + PDF)")
     parser.add_argument("--out", default=os.path.join("docs", "figures"))
+    parser.add_argument("--repair-csv", default=os.path.join("docs", "messung_selbstheilung.csv"),
+                        help="Level 5: output of measure_repair.py --csv (Windows run)")
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
     keys = make_keys(10000)
@@ -271,6 +344,7 @@ def main():
     fig_first_full(args.out)
     fig_latency(args.out)
     fig_availability(args.out, [f"k{i}" for i in range(10000)])
+    fig_selbstheilung(args.out, args.repair_csv)
 
 
 if __name__ == "__main__":
