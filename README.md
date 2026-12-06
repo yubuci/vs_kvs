@@ -78,7 +78,7 @@ Regeln des Clients:
 
 - `SET` geht an den Primary; `GET` und `STATS` gehen an den ersten erreichbaren Server der Liste.
 - Antwortet ein Server mit `ERR NOT_PRIMARY <port>`, wiederholt der Client den Befehl einmal beim genannten Port.
-- Ist der Primary nicht erreichbar, schlägt `SET` mit einer Fehlermeldung fehl (Exit-Code 2); `GET` wird weiter von einem Backup beantwortet. Einen neuen Primary gibt es erst in Level 5.
+- Ist der Primary nicht erreichbar, schlägt `SET` mit einer Fehlermeldung fehl (Exit-Code 2); `GET` wird weiter von einem Backup beantwortet. Einen automatischen Primary-Wechsel gibt es in Level 2 nicht; die automatische Fehlerbehandlung (Leaderwahl, Reparatur) kommt in Level 5 für den partitionierten Cluster.
 - Eine fehlerhafte `servers.json` ergibt eine verständliche Fehlermeldung statt eines Tracebacks.
 
 ## Tests
@@ -115,7 +115,7 @@ docs/notlar.md        Entscheidungen und Probleme (Projekttagebuch)
 ## Bekannte Einschränkungen (Level 1)
 
 - Die Daten liegen nur im RAM: Beim Beenden des Servers gehen sie verloren.
-- Replikation nur vom Primary zu den Backups (Level 2); kein automatischer Primary-Wechsel (Level 5) und keine Partitionierung (Level 3).
+- Replikation nur vom Primary zu den Backups (Level 2); kein automatischer Primary-Wechsel und keine Partitionierung (Level 3). Fehlererkennung und Selbstheilung gibt es ab Level 5, und zwar für den partitionierten Cluster (`servers_level5.json`).
 - Keine Authentifizierung und keine Verschlüsselung (laut Aufgabenstellung nicht verlangt).
 
 <!-- README.md dosyasına eklenecek "Level 3" bölümü -->
@@ -199,4 +199,55 @@ python -m tests.measure_latency --level 4
 - **Windows'ta failover yavaştır:** Windows reddedilen bir bağlantıyı yaklaşık 2 sn bekletir. Sahip
   kapalıyken her `GET` bu kadar gecikir (`measure_latency --level 4` bunu ayrıca ölçer).
 - **Okuma tek kopyadan yapılır:** yedek geride kaldıysa eski değer okunabilir (bilinen sınır, raporda).
-- Protokol ayrıntıları: `docs/protokol.md`, sürüm 1.3.
+- Protokol ayrıntıları: `docs/protokol.md`, sürüm 1.3 (Level 5 için 1.4).
+
+
+## Level 5: arıza tespiti, leader seçimi, kendini onarma
+
+Level 4'te bir sunucu çökünce key'lerinin bir kısmı **tek kopyada** kalıyordu ve bunu kimse fark
+etmiyordu; sunucu geri gelmezse ikinci bir arıza o key'leri siliyordu. Level 5'te sunucular bunu
+kendileri halleder:
+
+1. **Heartbeat:** her sunucu diğerlerine 500 ms'de bir `PING` atar; üst üste 3 cevapsız → "düştü".
+2. **Leader seçimi (Raft-lite):** sunucular `VOTE` ile bir leader seçer; leader 500 ms'de bir `LEAD`
+   gönderir. Leader düşerse birkaç saniye içinde yenisi seçilir (daha büyük bir *term* ile).
+3. **View ve onarım:** leader "kümede şu an kimler var" kararını (`VIEW`) duyurur. Her sunucu eksik
+   kopyaları yeni sahiplere gönderir: birkaç saniye sonra her key yine **iki kopyada**. Düşen sunucu
+   geri gelince view'a geri alınır ve kendi key'lerini çeker.
+
+### Çalıştırma
+
+```bash
+# 1. Kümeyi başlat (servers_level5.json = servers_level4.json + "self_healing": true)
+python -m scripts.start_cluster --config servers_level5.json
+
+# 2. Başka bir terminalde: şu an leader kim? (özet + her sunucunun gördüğü)
+python -m client.client --cluster servers_level5.json LEADER
+python -m client.client --cluster servers_level5.json            # shell: SET, GET, STATS, LEADER
+
+# 3. Demo: 200 key, leader'ı kapat -> yeni leader, her key yine 2 kopyada -> geri başlat
+python -m scripts.demo_level5
+python -m scripts.demo_level5 --stop follower   # leader olmayan bir sunucuyu kapat
+
+# 4. Ölçümler
+python -m tests.measure_detection               # arıza tespit süresi, yanlış alarm (Öğrenci1)
+python -m tests.measure_election                # yeni leader süresi, seçim güvenliği (Öğrenci2)
+python -m tests.measure_repair                  # 2 kopyaya dönüş süresi, kapasite (Öğrenci3)
+```
+
+`"self_healing"` alanı olmayan bir dosya `false` demektir: `servers_level4.json` Level 4 gibi
+çalışmaya devam eder (PING yok, seçim yok, onarım yok).
+
+### Bilmeniz gerekenler
+
+- **`LEADER` client'ta her sunucuya sorulur.** Tek satırlık cevap, en büyük term'i bilen sunucunun
+  gördüğü leader'dır: leader düştükten hemen sonra bazı sunucular birkaç yüz ms boyunca eski leader'ı
+  (eski term'le) söyler; daha büyük term her zaman daha yeni bilgidir. `LEADER NONE <term>`: seçim sürüyor.
+- **Aynı term'de iki leader olamaz:** her sunucu bir term'de en fazla bir oy verir, çoğunluk 3'te 2'dir.
+- **Kapasite:** 3 sunucudan biri düşünce kalan ikisi **her** key'i tutar; onarım en fazla 256 key'e
+  kadar tam başarılı olur. Demo bu yüzden 200 key kullanır.
+- **Temizlik yok:** düşen sunucu geri gelince diğerleri fazladan kopyaları silmez; `STATS` toplamı
+  2 × key'den büyük kalır (demo bunu gösterir).
+- **Raft-lite:** yalnızca seçim var; log replikasyonu ve term'in diske yazılması yok (veriyi Level 4
+  replikasyonu taşır). Yeniden başlayan sunucu term 0'dan başlar ve ilk `LEAD` ile öğrenir.
+- Protokol ayrıntıları: `docs/protokol.md`, sürüm 1.4. Tasarım kararları: `docs/notlar.md`.

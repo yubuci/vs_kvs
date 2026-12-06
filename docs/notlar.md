@@ -742,13 +742,30 @@ Hedef: Level 4'te bir sunucu çökünce sistem bunu fark etmiyor. Level 5'in ilk
 - Tüm testler: **561 test, Linux 88 sn, iki çalıştırmada da OK.**
 - Test sırasında bulunan hata (testte): leader öldürüldükten hemen sonra hayatta kalanlar birkaç yüz ms boyunca hâlâ ölü leader'ı söylüyor. "Yeni leader" beklenirken artık yalnızca canlı bir sunucu leader sayılıyor.
 
-### Ölçüm: tests/measure_repair.py (Linux; Windows'ta tekrarlanacak)
+### Ölçüm: tests/measure_repair.py (Linux ve Windows)
 - Düzenek: 3 sunucu, 200 key. Bir sunucu öldürülüyor; "iki kopya" dışarıdan ölçülüyor: düşenin key'lerinin **hepsi** iki hayatta kalandan da `VALUE` ile okunuyor. GET kullanılıyor, STATS değil: temizlik olmadığı için (bölüm 9) geri katılmadan sonra hayatta kalanlar zaten 200 key tutuyor olabilir; GET yalnızca key hem depoda hem de güncel view'da sahibiyse `VALUE` döndürüyor. Ara adımlar (tespit, seçim, view, onarım bitti) sunucu loglarından.
 - Sonuç (06.12, Linux, 2 × 5 tekrar + 2 tekrarlık deneme):
   - **Leader olmayan düşünce:** tespit ~1,0–1,35 sn, view tespitle aynı ms, iki kopya medyan ~1,5 sn (1,28–1,66). Beklenen 1,5–2,5 sn: alt sınırda, çünkü Linux kapalı porta bağlanmayı hemen reddediyor (Öğrenci1'in tespit ölçümüyle aynı neden).
   - **Leader düşünce:** yeni leader ~1,2–2,2 sn, iki kopya medyan ~1,7 sn (1,56–2,40). Beklenen 3–5 sn'den **belirgin hızlı.** Plan seçim ve tespiti art arda saymıştı; gerçekte ikisi aynı anda işliyor (seçim süresi son LEAD'den, tespit son PONG'dan sayılıyor) ve yeni leader seçilir seçilmez `propose` ediyor. Doğru tahmin: max(seçim, tespit) + 0,2 sn bekleme + onarım.
   - Onarımın kendisi (REPL'ler) ~120–150 key için 3–6 ms; süreyi tespit/seçim ve 0,2 sn'lik bekleme belirliyor.
 - **Kapasite (300 key, bir follower öldürüldü):** iki hayatta kalan da `STATS 256`'da durdu; 212 key iki kopyada, **88 key tek kopyada** (her biri 44 key'i reddetti, kümeler ayrık); onarımda 88 REPL `ERR FULL` aldı. Beklenen tam olarak buydu: 300 − 256 = 44 sunucu başına.
+- **Windows 11 (06.12, 2 × 10 tekrar, `docs/messung_selbstheilung.csv`, `abb_selbstheilung`):**
+
+  | Ne düştü | Tespit | Yeni leader | View | İki kopya (medyan, min–max) | Linux iki kopya |
+  |---|---|---|---|---|---|
+  | Leader olmayan | 1,53 sn | – | 1,53 sn | **1,81 sn** (1,57–2,08) | ~1,5 sn |
+  | Leader | 1,52 sn | 2,09 sn | 2,13 sn | **2,40 sn** (2,13–2,74) | ~1,7 sn |
+
+  - 20 tekrarın 20'si de onarıldı. Leader olmayan için beklenen 1,5–2,5 sn'nin içinde; leader için yine beklenen
+    3–5 sn'den belirgin hızlı (aynı neden: tespit ve seçim aynı anda işliyor).
+  - Windows Linux'tan ~0,3–0,7 sn yavaş: kapalı porta giden her PING/VOTE 0,3 sn'lik zaman aşımını dolduruyor
+    (Linux hemen reddediyor). `measure_election` ile tutarlı (Windows seçim medyanı 2,05 sn ↔ burada 2,09 sn).
+  - View'dan iki kopyaya ~0,25 sn: 0,2 sn bekleme + onarım (REPL'ler ms düzeyinde).
+  - Tek sapma, leader tekrar 8: yeni leader 1,49 sn'de ama view 2,50 sn'de (~1 sn geç); diğer 19 tekrarda view
+    seçimle/tespitle aynı ms. Muhtemel neden: yeni leader seçildiğinde ölü sunucuyu henüz "düştü" saymamıştı
+    (tespit 1,44 sn, seçimle neredeyse aynı an), view bir sonraki değişiklik turunda geldi. Sonuç doğru, yalnızca geç.
+  - Kapasite (300 key): Linux'la **aynı** sonuç — iki sunucu `STATS 256`, 212 key iki kopyada, 88 tek kopyada,
+    88 REPL `ERR FULL` (114 uygulandı). Deterministik, platformdan bağımsız.
 
 ### Windows'ta ilk çalıştırma (06.12)
 - 561 testten yalnızca kaos testi bir kez düştü: 71 kopya eksikti, hepsi tek sunucuda (≈ ilk yeniden başlatma turundaki ~107 key'in 2/3'ü). Tahmin: geri katılan sunucu SYNCING'de kaldı ya da key'lerini alamadı; kesin neden görülemedi.
@@ -761,9 +778,119 @@ Hedef: Level 4'te bir sunucu çökünce sistem bunu fark etmiyor. Level 5'in ilk
 - **Öğrenci1 (bilinen pencere):** yeniden başlayan sunucunun açılış toparlanması (Level 4 `on_ready`) 0 kayıt alıyor, çünkü diğerleri onu henüz view'a almadı; sonra `ready = True` oluyor ve VIEW gelene kadar (Linux'ta ~0,2–0,7 sn) kendi key'leri için NOT_FOUND diyebilir. VIEW gelince SYNCING'e geçip doğru veriyi çekiyor. Kesin çözüm `on_ready`'de olurdu (self-healing'de ilk VIEW'u ya da leader'ın onayını beklemek), ama ilk açılışta hiç VIEW gelmediği için basit değil; rapora "bilinen sınır" olarak yazılabilir.
 - **Ortak iş (bölüm 9, temizlik):** geri katılmadan sonra eski sahipler key'leri silmiyor; STATS toplamı 2 × key'den büyük kalıyor. Ayrıca bu eski kopyalar sonradan tekrar sahip olunduğunda (başka bir arızada), yeni sahipten gelen REPL'e kadar kısa süre eski değeri döndürebilir.
 - **Level 4'ten kalan:** Replicator bir hedefi "behind" yapınca o hedefin sahibi olmaya devam ettiği key'lere yapılan yazmalar ona gitmiyor; onarım yalnızca sahipliği değişen key'leri gönderiyor. Tekrar deneme bu durumu daraltıyor ama kapatmıyor.
-- **Windows'ta (Aşama C):** `python -m tests.measure_repair --csv docs/messung_selbstheilung.csv` ve ardından `python -m tests.plot_figures` → `docs/figures/abb_selbstheilung.png/.pdf` (zaman çizelgesi: arıza → tespit → seçim → view → 2 kopya, leader ve leader olmayan için).
+- ~~**Windows'ta (Aşama C):** `measure_repair --csv` + `plot_figures`~~ → yapıldı (06.12, yukarıdaki tablo).
 
 ### Rapor notu (Öğrenci3)
 - Evaluation (5): Level 4'te arızadan sonra key'ler süresiz tek kopyada kalıyordu (ikinci arıza = kayıp); Level 5'te ~1,5–2,5 sn içinde iki kopya, kaos testinde kayıp yok. Bedeli: arıza sırasında kapasite 256 key (ölçüldü: 300 key'de 88'i tek kopyada), sürekli PING/LEAD trafiği.
 - Tahmin ile ölçüm farkı (leader düşünce 3–5 sn yerine ~1,7 sn) iyi bir "önce tahmin, sonra ölçüm" örneği: hata hesapta (paralel olayları seri saymak), sistemde değil.
 - Tasarım: merkezi onarım listesi yok; her sunucu kendi deposunu iter, tekrarlar seq sayesinde zararsız (idempotent).
+
+## 2026-12-06 (Öğrenci2, Level 5 Aşama B: client `LEADER`, seçim ölçümü, demo)
+
+**Yapılanlar (dal `level5-election`)**
+- `client/client.py`: `LEADER` komutu.
+  - `ShardedClient.leaders()`: her sunucuya `LEADER` sorulur → `{node_id: (term, leader_port | None) | None}`
+    (yapılandırma sırasıyla; `None` = ulaşılamadı ya da cevap LEADER biçiminde değil, ör. Level 4'ün `ERR UNKNOWN`'u).
+  - `send_command("LEADER")`: tek satır, **en büyük term'i bilen sunucuların** gördüğü leader
+    (`summarize_leaders`); o term'de kimse leader bilmiyorsa `LEADER NONE <term>`; hiç cevap yoksa `KVError`.
+  - Tek komut (`--cluster ... LEADER`) ve shell'de özet + sunucu başına satır (`format_leader_report`);
+    hiç cevap yoksa çıkış kodu 2. Tek sunucuya (`--port`) `LEADER` aynen gider, cevap aynen döner.
+- `tests/measure_election.py` (yeni): tahmin (gerçek `Election` + `test_election.Sim`, 200 senaryo) ve
+  gerçek 3 sunuculu kümede ölçüm (leader'ı rastgele bir anda öldür, hayatta kalanlara 20 ms'de bir
+  `LEADER` sor; bütün cevaplarda aynı term'de iki leader var mı?).
+- `scripts/demo_level5.py` (yeni): 200 key → leader'ı (ya da `--stop follower` ile bir follower'ı)
+  durdur → yeni leader, her key iki hayatta kalanda da → kapalıyken 10 key yaz → geri başlat, kendi
+  key'lerini ve 10 yeni key'i kendisi veriyor, üçü aynı leader'ı söylüyor. Kendi sonuçlarını kontrol
+  ediyor (`demo_level4` gibi), bir kontrol tutmazsa çıkış kodu 1.
+- `README.md`: Level 5 bölümü (çalıştırma, bilinmesi gerekenler); Level 2 bölümündeki "yeni primary
+  Level 5'te gelecek" cümlesi düzeltildi (Level 5 Level 2 kümesine değil, sharding kümesine ait).
+- `docs/protokol.md` 1.4: Öğrenci1 ve Öğrenci3'ün uygulamasından gelen kurallar eklendi (L5 mesajları
+  sahiplik ve `ERR SYNCING`'den önce; `VIEW` cevapları, aynı id + aynı üyeler `OK`, bilinmeyen port
+  `ERR UNKNOWN`; `view_id` kuralı; client'ta `LEADER` özeti).
+- Testler: `test_client_routing.py` +14 (86 → 100): `TestShardedLeader` (11) ve `TestLeaderCommandLine` (3).
+  Toplam 561 → 575, hepsi geçiyor (Linux); Windows bulgusundan sonra +2 (aşağıda) → 577.
+
+**Kararlar**
+- *Özet kuralı "en büyük term":* leader öldükten hemen sonra hayatta kalanlardan biri birkaç yüz ms
+  eski leader'ı (eski term'le) söylemeye devam ediyor. Raft'ta daha büyük term her zaman daha yeni bilgi
+  ve aynı term'de iki leader olamaz; bu yüzden en büyük term'in leader'ı tek ve doğru. O term'i bilen
+  ama leader bilmeyen varsa (seçim sürüyor) eski term'in leader'ı DÖNDÜRÜLMEZ, `LEADER NONE` döner.
+- *Hiç cevap yoksa hata, tahmin yok:* `STATS`'taki kuralla aynı (eksik bir toplam veri kaybı gibi görünürdü;
+  uydurulmuş bir leader da yanıltıcı olurdu).
+- *Demo GET'i hayatta kalanlara DOĞRUDAN soruyor:* client'ın failover'ı her key'i zaten okurdu; "iki
+  kopyada" ancak iki sunucunun da `VALUE` demesiyle gösterilebilir (Öğrenci3'ün ölçümüyle aynı yöntem).
+
+**Doğrulama**
+- Mutasyon denemesi (client): 6 bozulmuş sürümün hepsi yakalandı (en küçük term, eski term'in leader'ı,
+  hiç cevap yokken hata yok, LEADER yalnızca ilk sunucuya, kapalı sunucu istisna fırlatıyor, çıkış kodu hep 0).
+- Gerçek kümede: `--cluster servers_level5.json LEADER` → `LEADER 1 5001` + üç satır.
+- Demo (Linux, 06.12): leader 5000 durduruldu → yeni leader 1,99 sn'de (term 2); 136 key'in hepsi
+  2,43 sn'de iki hayatta kalanda; `STATS` 200 / 200; geri başlatılan sunucu 136 eski + 10 yeni key'ini
+  kendisi verdi; son durumda `STATS` 146 / 210 / 210 (temizlik yok). `--stop follower` ile de bütün
+  kontroller geçti.
+
+**Ölçüm: leader seçim süresi** (Linux, 06.12, `measure_election --seed 1`, 10 tekrar)
+
+| | Medyan | En az | En çok | n |
+|---|---|---|---|---|
+| Tahmin (Sim, gerçek `Election` kodu) | 1,69 sn | 1,04 | 2,77 | 200 |
+| Ölçüm (gerçek küme) | 1,81 sn | 1,20 | 2,51 | 10 |
+
+- Ölçüm tahminin ~0,1 sn üstünde: ağ ve süreçler arası gecikme + 20 ms'lik yoklama + yeni leader'ın
+  LEAD'inin ikinci sunucuya ulaşması. Aralık tutuyor (1,0–3,0 sn).
+- Term atlaması > 1 (ilk tur sonuçsuz, split vote): 0/10.
+- Seçim güvenliği: 2.396 `LEADER` cevabı, 11 farklı term; aynı term'de iki leader **hiç** görülmedi.
+- Öğrenci3'ün `measure_repair` ölçümüyle tutarlı (orada yeni leader ~1,2–2,2 sn, loglardan).
+
+**Windows'ta ilk çalıştırma (06.12) ve iki düzeltme**
+
+*1. Demo, yazmadan önce `ERR SYNCING` aldı.* Windows'ta leader açılıştan hemen sonra (0,0 sn) bilindi,
+ama sunucular açılış toparlanmasını (Level 4, `recover_from_peers`) henüz bitirmemişti: henüz açılmamış
+bir eşe bağlanmak Windows'ta zaman aşımına kadar sürüyor. İlk `SET` → "iki kopya da `ERR SYNCING`".
+Linux'ta seçim (~1,5 sn) toparlanmadan uzun sürdüğü için görülmemişti. Düzeltme: demo yazmadan önce
+üç sunucu için `wait_synced` bekliyor (yeni kontrol satırı). Sistem hatası değil, demonun bir varsayımıydı.
+
+*2. Bir tekrarda iki tur split vote: yeni leader 6,5 sn (term 10 → 13).* Windows ölçümünün 10.
+tekrarında. Sebep: `election.py` VOTE'ları eşlere **sırayla** gönderiyordu. Ölü leader listede önce
+gelince, canlı eşe giden VOTE, ölüye bağlanma denemesinin 0,3 sn'lik zaman aşımını bekliyordu (Linux'ta
+kapalı port anında reddedildiği için bu bekleme yoktu). Bu 0,3 sn içinde diğer follower'ın süresi de
+dolup aday oluyor, ikisi de yalnızca kendine oy veriyor → çoğunluk yok → rastgele süreyle yeniden.
+Düzeltme: `_broadcast` VOTE ve LEAD'i eşlere **paralel** gönderiyor (eş başına bir thread); kapalı bir
+eş artık diğerine giden mesajı geciktirmiyor. Yeni sınıf `TestParalelGonderim` (2 test): ölü eş 0,3 sn
+bekletirken canlı eşe giden VOTE ve LEAD < 0,1 sn'de çıkıyor. Mutasyon: gönderim yeniden sıralı yapılınca
+iki test de kırmızı. Rapor için: Level 4'teki "Windows bağlantı reddini geciktiriyor" etkisinin üçüncü
+görünüşü (Level 2: test süresi, Level 4: çöküş sonrası ilk yazma, Level 5: split vote olasılığı).
+
+**Ölçüm: leader seçim süresi** (`measure_election`, 10 tekrar; tahmin 200 senaryo: medyan 1,69 sn, 1,04–2,77)
+
+| Ortam | Medyan | En az | En çok | Split vote | Aynı term'de iki leader |
+|---|---|---|---|---|---|
+| Linux, ilk sürüm (sıralı gönderim) | 1,81 sn | 1,20 | 2,51 | 0/10 | yok (2.396 cevap) |
+| Windows 11, ilk sürüm (sıralı gönderim) | 1,98 sn | 1,65 | **6,50** | **1/10** (term +3) | yok (1.487 cevap) |
+| Linux, paralel gönderim | 1,63 sn | 1,14 | 2,07 | 0/10 | yok (2.371 cevap) |
+| **Windows 11, paralel gönderim** | **2,05 sn** | 1,65 | 2,54 | **0/10** | yok (1.177 cevap) |
+
+- Paralel gönderimle Windows'ta 10 tekrarın hepsi 1,65–2,54 sn, split vote yok: düzeltme işe yaradı.
+- Windows'un medyanı tahminin ~0,35 sn üstünde (Linux ~0 / +0,1). Açıklama: oylar paralel gidiyor ama aday
+  ancak BÜTÜN cevaplar gelince (ölü eşe bağlanma denemesi dahil) sayıyor ve leader olduğunu ilan ediyor;
+  Windows'ta ölü eş 0,3 sn'lik zaman aşımını dolduruyor. Tahmin + 0,3 sn ≈ 2,0 sn = ölçüm. Olası iyileştirme
+  (yapılmadı): çoğunluk oyu gelir gelmez leader olmak, kalan cevapları beklememek.
+- Demo (Linux, paralel gönderim, 06.12): yeni leader 2,61 sn, 136 key 2,89 sn'de iki kopyada, bütün
+  kontroller geçti.
+- Demo (Windows 11, paralel gönderim, 06.12): **bütün kontroller geçti.** Açılışta leader 0,1 sn'de, üç sunucu
+  da toparlanmayı bitirdi (ERR SYNCING yok), 200/200 SET, 400 kayıt (136/126/138). Leader 5000 durdu:
+  yeni leader 5002, term 2, **4,11 sn**; kaybolan kopyası olan 136 key **6,93 sn**'de iki canlı sunucuda
+  (5001: 200, 5002: 200). Kapalıyken 10 yeni key yazıldı; 5000 geri gelince 136 eski + 10 yeni key'i
+  kendisi cevapladı, üçü de "term 2, leader 5002" dedi. Son STATS 566 (146/210/210; fazla kopyalar
+  temizlenmiyor, plan madde 9).
+- Demo'daki 4,11 sn ile `measure_election`'ın 2,05 sn'si neden farklı: demo leader'ı `client.leaders()`
+  ile soruyor, bu da üç sunucuya SIRAYLA bağlanıyor, ölü 5000'e de. Windows'ta kapalı porta bağlanmak
+  ~2 sn sürdüğü için demo her ~2 sn'de bir bakabiliyor; süre bu ızgaraya yuvarlanıyor (Linux'ta 2,61 sn).
+  Seçim süresinin sayısı olarak rapora `measure_election` yazılmalı (20 ms'de bir yalnız canlılara soruyor);
+  demo yalnızca "çalışıyor mu" gösterir. Onarım süresi (6,93 sn) de aynı gecikmeyi içeriyor.
+
+**Sırada (Öğrenci2, Aşama C)**
+- ~~Windows'ta düzeltilmiş sürümle `measure_election` ve `demo_level5`~~ → yapıldı (06.12, yukarıda).
+  Rapor 5.x için Linux ve Windows yan yana.
+- Rapor notu: Raft'ın seçim kısmı, "en büyük term" kuralı (client'ta), tahmin ile ölçümün karşılaştırması
+  (yine "önce tahmin, sonra ölçüm"; bu sefer tahmin gerçek seçim kodunu sahte saatle çalıştırarak yapıldı).

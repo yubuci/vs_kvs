@@ -461,6 +461,19 @@ client -> 5000: LEADER
    değilse `None`. Bir aday için `None` **oy yok** demektir; bozuk bir cevap asla oy sayılmaz.
 8. `LEADER` cevabındaki term 0 olabilir (hiç seçim olmadan sorulursa); bu yüzden orada 0 geçerlidir.
 
+### Sunucuların uyguladığı ek kurallar (06.12, Öğrenci1 ve Öğrenci3'ün uygulamasından)
+
+- **Sıra:** `PING`, `VOTE`, `LEAD`, `VIEW`, `LEADER` sahiplik kontrolünden ÖNCE işlenir (key'leri yok)
+  ve `ERR SYNCING` durumundan etkilenmez: toparlanan bir sunucu da seçime ve heartbeat'e katılır.
+- **`VIEW` cevapları:** eski `view_id` → `ERR STALE <güncel id>`; aynı `view_id` ve aynı üyeler → `OK`
+  (leader iki kez gönderdi, değişiklik yok); aynı `view_id` ama farklı üyeler → `ERR STALE <güncel id>`
+  (tek leader ile olmamalı); yapılandırma dosyasında olmayan bir port → `ERR UNKNOWN`.
+  Üyeler sunucuda sıralanır (sıra anlamsız), yani `5002,5000` ile `5000,5002` aynı view'dır.
+- **`view_id`:** leader `max(term × 1000, eski id) + 1` kullanır; böylece id yalnızca artar ve yeni bir
+  term'in view'ı eski term'inkinden her zaman büyüktür. Başlangıç view'ı (0, bütün sunucular) duyurulmaz.
+- **`LEADER` client'ta:** sharding client'ı (`--cluster`) bunu her sunucuya sorar ve en büyük term'i
+  bilen sunucunun gördüğünü özetler (README, Level 5). Tek bir sunucuya (`--port`) sorulursa cevap aynen döner.
+
 ### Bir Level 4 sunucusu
 
 `self_healing` kapalı bir sunucu bu mesajların hiçbirini işlemez, hepsine `ERR UNKNOWN` der
