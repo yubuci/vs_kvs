@@ -10,6 +10,8 @@ Dört mod:
                 python -m client.client --cluster servers_level3.json --placement modn GET k1
     Shard (L4): python -m client.client --cluster servers_level4.json SET k1 merhaba
                 ("replicas": 2 dosyada: key'in iki kopyası var, sahibi kapalıysa yedeğe gidilir)
+    Level 5:    python -m client.client --cluster servers_level5.json LEADER
+                (her sunucuya "leader kim?" sorulur; özet + sunucu başına satır yazılır)
 
 Client satırı olduğu gibi sunucuya gönderir; doğrulamada son söz sunucunundur.
 Küme modunda yalnızca "komut SET mi?" sorusuna bakılır (yönlendirme için).
@@ -21,8 +23,8 @@ import sys
 
 from common.config import VALID_PLACEMENTS, ConfigError, load_servers, load_shard_config, primary_of
 from common.protocol import (
-    CMD_GET, CMD_SET, CMD_STATS, ENCODING, ERR_SYNCING, RESP_STATS, encode_line, format_stats,
-    parse_not_primary, parse_wrong_node, read_line,
+    CMD_GET, CMD_LEADER, CMD_SET, CMD_STATS, ENCODING, ERR_SYNCING, RESP_STATS, encode_line,
+    format_leader, format_stats, parse_leader, parse_not_primary, parse_wrong_node, read_line,
 )
 from common.ring import DEFAULT_VNODES, make_owners, node_id
 
@@ -261,6 +263,8 @@ class ShardedClient:
       ERR WRONG_NODE <port>-> the same host, that port; the command is repeated ONCE (Level 3 rule)
       STATS                -> asked from EVERY server; the answer is "STATS <total>" (copies included,
                               so with replicas = 2 the number of different keys is about total / 2)
+      LEADER               -> Level 5: asked from EVERY server; the answer is the view of the server
+                              with the HIGHEST term (see _agreed_leader); leaders() gives every answer
       anything else        -> the FIRST server in the list (no key, nothing to route by:
                               the server's own validation gives the ERR answer)
 
@@ -319,6 +323,9 @@ class ShardedClient:
         if cmd == CMD_STATS and len(parts) == 1:
             return self._total_stats()                    # every server answered: no single last_server
 
+        if cmd == CMD_LEADER and len(parts) == 1:
+            return self._agreed_leader()                  # Level 5: every server is asked
+
         if cmd in (CMD_SET, CMD_GET) and len(parts) >= 2 and parts[1]:
             holders = [self._addresses[nid] for nid in self._owners(parts[1])]
             if len(holders) == 1:
@@ -342,6 +349,23 @@ class ShardedClient:
         the owner normally, the backup when the owner is down.
         """
         return self._last_server
+
+    def leaders(self):
+        """Level 5: {"127.0.0.1:5000": (term, leader_port | None) | None, ...} in config order.
+
+        Her sunucuya LEADER sorulur. Değer:
+          (term, port)   bu sunucuya göre term'in leader'ı port
+          (term, None)   bu sunucu leader bilmiyor (seçim sürüyor ya da henüz hiç olmadı: "LEADER NONE")
+          None           sunucuya ulaşılamadı ya da cevap LEADER biçiminde değil (ör. Level 4
+                         sunucusunun "ERR UNKNOWN"u)
+        """
+        result = {}
+        for nid, addr in self._addresses.items():
+            try:
+                result[nid] = parse_leader(self._ask(addr, CMD_LEADER))
+            except KVError:
+                result[nid] = None
+        return result
 
     def stats_per_server(self):
         """{"127.0.0.1:5000": 87, ...} in config order; None for a server with no usable answer."""
@@ -441,6 +465,14 @@ class ShardedClient:
             return int(number)
         return None
 
+    def _agreed_leader(self):
+        """Tek satırlık LEADER cevabı: en BÜYÜK term'i bildiren sunucunun gördüğü (summarize_leaders).
+        Hiçbir sunucudan LEADER cevabı gelmezse KVError (STATS'taki gibi: tahmin etmek yerine hata)."""
+        summary = summarize_leaders(self.leaders())
+        if summary is None:
+            raise KVError("LEADER: hiçbir sunucudan cevap alınamadı (sunucular kapalı ya da self_healing kapalı)")
+        return format_leader(*summary)
+
     def _total_stats(self):
         counts = self.stats_per_server()
         missing = [nid for nid, count in counts.items() if count is None]
@@ -463,8 +495,50 @@ def format_stats_report(counts):
     return "\n".join(lines)
 
 
+def summarize_leaders(leaders):
+    """leaders(): sözlüğünden tek bir (term, leader_port | None); hiç cevap yoksa None.
+
+    Kural: en BÜYÜK term'i bildiren sunucuların gördüğü. Neden: bir leader düştükten hemen sonra
+    bazı sunucular birkaç yüz ms boyunca eski leader'ı (eski term'le) söylemeye devam eder. Raft'ta
+    daha büyük term her zaman daha yeni bilgidir; aynı term'de iki farklı leader olamaz (seçim
+    güvenliği), bu yüzden o term'in leader'ı tektir. O term'i bilenlerden biri leader söylüyorsa o,
+    hiçbiri söylemiyorsa None (seçim sürüyor).
+    """
+    answers = [a for a in leaders.values() if a is not None]
+    if not answers:
+        return None
+    top = max(term for term, _port in answers)
+    named = [port for term, port in answers if term == top and port is not None]
+    return top, (named[0] if named else None)
+
+
+def format_leader_report(leaders):
+    """LEADER için kabuk metni: önce özet satırı (summarize_leaders), sonra sunucu başına bir satır."""
+    summary = summarize_leaders(leaders)
+    lines = [format_leader(*summary) if summary else "LEADER ? (hiçbir sunucudan cevap yok)"]
+    for nid, answer in leaders.items():
+        if answer is None:
+            text = "ulaşılamıyor / LEADER bilmiyor"
+        elif answer[1] is None:
+            text = f"term {answer[0]}, leader yok (seçim sürüyor)"
+        else:
+            text = f"term {answer[0]}, leader {answer[1]}"
+        lines.append(f"  {nid}: {text}")
+    return "\n".join(lines)
+
+
+def _is_leader_command(client, line):
+    """LEADER, sharding client'ında sunucu başına raporla gösterilir (tek komut ve kabuk)."""
+    return line.strip().upper() == CMD_LEADER and hasattr(client, "leaders")
+
+
 def run_once(client, line):
     """Tek komut modu. Çıkış kodu: 0 başarılı, 1 sunucu ERR döndü, 2 bağlantı hatası."""
+    if _is_leader_command(client, line):
+        # Level 5: tek satır yerine sunucu başına rapor (demo ve hata ayıklama için daha faydalı)
+        leaders = client.leaders()
+        print(format_leader_report(leaders))
+        return 0 if summarize_leaders(leaders) else 2
     try:
         response = client.send_command(line)
     except KVError as e:
@@ -476,7 +550,8 @@ def run_once(client, line):
 
 def run_shell(client):
     """Etkileşimli mod: 'exit' ya da 'quit' ile çıkılır."""
-    print(f"{client.describe()} sunucusuna bağlanılıyor. Komutlar: SET <key> <value>, GET <key>, STATS, exit")
+    print(f"{client.describe()} sunucusuna bağlanılıyor. Komutlar: SET <key> <value>, GET <key>, STATS, "
+          f"LEADER (Level 5), exit")
     try:
         client.connect()
     except KVError as e:
@@ -498,6 +573,8 @@ def run_shell(client):
         try:
             if line.strip().upper() == CMD_STATS and hasattr(client, "stats_per_server"):
                 print(format_stats_report(client.stats_per_server()))   # sharded: total + per server
+            elif _is_leader_command(client, line):
+                print(format_leader_report(client.leaders()))           # Level 5: özet + sunucu başına
             else:
                 print(client.send_command(line))
         except KVError as e:
@@ -525,7 +602,7 @@ def main():
     parser.add_argument("--host", default="127.0.0.1", help="sunucu adresi (varsayılan: 127.0.0.1)")
     parser.add_argument("--port", type=int, help="sunucu portu (tek sunucu modu)")
     parser.add_argument("--servers", help="servers.json yolu (Level 2 küme modu; --port ile birlikte kullanılmaz)")
-    parser.add_argument("--cluster", help="servers_level3.json / servers_level4.json yolu (sharding; kopya sayısı "
+    parser.add_argument("--cluster", help="servers_level3/4/5.json yolu (sharding; kopya sayısı "
                                           "dosyadaki \"replicas\"; --port ve --servers ile birlikte kullanılmaz)")
     parser.add_argument("--placement", choices=VALID_PLACEMENTS,
                         help="dosyadaki yerleştirmeyi geçersiz kıl (yalnızca --cluster ile)")

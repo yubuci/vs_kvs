@@ -19,7 +19,8 @@ import time
 import unittest
 
 from client.client import (
-    ClusterClient, KVClient, KVError, KVRoutingError, KVTimeout, ShardedClient, format_stats_report,
+    ClusterClient, KVClient, KVError, KVRoutingError, KVTimeout, ShardedClient, format_leader_report,
+    format_stats_report, summarize_leaders,
 )
 from common.config import ConfigError
 from common.protocol import ERR_SYNCING
@@ -600,6 +601,91 @@ class TestShardedStats(ShardedTestCase):
         self.assertIn("127.0.0.1:5001: ulaşılamıyor", partial)
 
 
+class TestShardedLeader(ShardedTestCase):
+    """Level 5: LEADER her sunucuya sorulur; tek satırlık cevap en büyük term'in leader'ı."""
+
+    def test_herkes_ayni_leaderi_soyluyor(self):
+        servers, entries = self.three("LEADER 3 5001")
+        c = self.sharded(entries)
+        self.assertEqual(c.send_command("LEADER"), "LEADER 3 5001")
+        self.assertEqual(c.send_command("leader"), "LEADER 3 5001")     # büyük/küçük harf fark etmez
+        for server in servers:
+            self.assertEqual(server.received(), ["LEADER", "LEADER"])    # her sunucuya soruldu
+
+    def test_sunucu_basina_cevaplar_sirayla(self):
+        servers = [self.fake("LEADER 3 5001"), self.fake("LEADER NONE 4"), self.fake("ERR UNKNOWN")]
+        c = self.sharded([shard_entry(s.addr) for s in servers])
+        leaders = c.leaders()
+        self.assertEqual(list(leaders), [node_id(*s.addr) for s in servers])     # yapılandırma sırası
+        self.assertEqual(list(leaders.values()), [(3, 5001), (4, None), None])
+
+    def test_en_buyuk_term_kazanir(self):
+        # Leader düştükten hemen sonra: biri hâlâ eski leader'ı (term 3) söylüyor, diğeri yenisini (term 4)
+        servers = [self.fake("LEADER 3 5000"), self.fake("LEADER 4 5002"), self.fake("LEADER 4 5002")]
+        c = self.sharded([shard_entry(s.addr) for s in servers])
+        self.assertEqual(c.send_command("LEADER"), "LEADER 4 5002")
+
+    def test_en_buyuk_termde_leader_yoksa_none(self):
+        # Seçim sürüyor: en yeni term'i bilen sunucu henüz leader bilmiyor; eski term'in leader'ı DÖNMEMELİ
+        servers = [self.fake("LEADER 3 5000"), self.fake("LEADER NONE 4")]
+        c = self.sharded([shard_entry(s.addr) for s in servers])
+        self.assertEqual(c.send_command("LEADER"), "LEADER NONE 4")
+
+    def test_ayni_termde_biri_biliyor_biri_bilmiyor(self):
+        # Yeni leader'ın LEAD'i bir sunucuya ulaşmış, diğerine henüz değil: bilen kazanır
+        servers = [self.fake("LEADER NONE 5"), self.fake("LEADER 5 5001")]
+        c = self.sharded([shard_entry(s.addr) for s in servers])
+        self.assertEqual(c.send_command("LEADER"), "LEADER 5 5001")
+
+    def test_kapali_sunucu_atlanir(self):
+        live = self.fake("LEADER 2 5001")
+        dead = (HOST, closed_port())
+        c = self.sharded([shard_entry(dead), shard_entry(live.addr)])
+        self.assertEqual(c.leaders(), {node_id(*dead): None, node_id(*live.addr): (2, 5001)})
+        self.assertEqual(c.send_command("LEADER"), "LEADER 2 5001")
+
+    def test_hic_cevap_yoksa_hata(self):
+        # Level 4 kümesi (LEADER'ı bilmiyor) ya da hepsi kapalı: tahmin etmek yerine KVError
+        for answer in ("ERR UNKNOWN", "LEADER", "LEADER x 5000", "OK"):
+            with self.subTest(answer=answer):
+                servers, entries = self.three(answer)
+                with self.assertRaises(KVError) as ctx:
+                    self.sharded(entries).send_command("LEADER")
+                self.assertIn("LEADER", str(ctx.exception))
+
+    def test_argumanli_leader_yonlendirilmez(self):
+        # "LEADER x" geçerli bir komut değil: ilk sunucuya gider, sunucunun ERR'i döner (diğer komutlar gibi)
+        servers, entries = self.three("ERR UNKNOWN")
+        c = self.sharded(entries)
+        self.assertEqual(c.send_command("LEADER x"), "ERR UNKNOWN")
+        self.assertEqual(servers[0].received(), ["LEADER x"])
+        self.assertEqual(servers[1].received() + servers[2].received(), [])
+
+    def test_last_server_yok(self):
+        servers, entries = self.three("LEADER 1 5000")
+        c = self.sharded(entries)
+        c.send_command("LEADER")
+        self.assertIsNone(c.last_server())                # STATS gibi: herkes cevap verdi
+
+    def test_rapor_metni(self):
+        report = format_leader_report({"127.0.0.1:5000": (3, 5001), "127.0.0.1:5001": (4, None),
+                                       "127.0.0.1:5002": None})
+        self.assertEqual(report.splitlines(), [
+            "LEADER NONE 4",
+            "  127.0.0.1:5000: term 3, leader 5001",
+            "  127.0.0.1:5001: term 4, leader yok (seçim sürüyor)",
+            "  127.0.0.1:5002: ulaşılamıyor / LEADER bilmiyor",
+        ])
+        self.assertEqual(format_leader_report({"127.0.0.1:5000": None}).splitlines()[0],
+                         "LEADER ? (hiçbir sunucudan cevap yok)")
+
+    def test_ozet_kurali(self):
+        self.assertIsNone(summarize_leaders({}))
+        self.assertIsNone(summarize_leaders({"a": None, "b": None}))
+        self.assertEqual(summarize_leaders({"a": (0, None)}), (0, None))      # henüz seçim olmadı
+        self.assertEqual(summarize_leaders({"a": (2, 5000), "b": (2, 5000), "c": (1, 5001)}), (2, 5000))
+
+
 class TestShardedCommandLine(FakeServerTestCase):
     """Runs `python -m client.client --cluster ...` as a real process."""
 
@@ -952,6 +1038,41 @@ class TestReplicatedCommandLine(FakeServerTestCase):
         result = self.run_client("--cluster", "servers_level4.json", "--replicas", "2", "GET", "k1")
         self.assertEqual(result.returncode, 2)
         self.assertIn("unrecognized arguments: --replicas", result.stderr)   # argparse, not a network error
+
+
+
+class TestLeaderCommandLine(FakeServerTestCase):
+    """Level 5: `python -m client.client --cluster ... LEADER` gerçek bir süreç olarak."""
+
+    # Yardımcılar ödünç alınır (miras alınsaydı TestShardedCommandLine'ın testleri iki kez çalışırdı)
+    run_client = TestShardedCommandLine.run_client
+    shard_file = TestShardedCommandLine.shard_file
+
+    def test_leader_raporu(self):
+        servers = [self.fake("LEADER 2 5001"), self.fake("LEADER 2 5001"), self.fake("LEADER 1 5000")]
+        path = self.shard_file(*(shard_entry(s.addr) for s in servers))
+        result = self.run_client("--cluster", path, "LEADER")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertEqual(lines[0], "LEADER 2 5001")
+        self.assertEqual(len(lines), 4)                   # özet + 3 sunucu
+        self.assertIn(f"{node_id(*servers[2].addr)}: term 1, leader 5000", result.stdout)
+
+    def test_leader_hic_cevap_yoksa_cikis_kodu_2(self):
+        servers = [self.fake("ERR UNKNOWN") for _ in range(2)]       # Level 4 sunucuları
+        path = self.shard_file(*(shard_entry(s.addr) for s in servers))
+        result = self.run_client("--cluster", path, "LEADER")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("LEADER ?", result.stdout)
+
+    def test_kabukta_leader(self):
+        servers = [self.fake("LEADER 7 5002") for _ in range(2)]
+        path = self.shard_file(*(shard_entry(s.addr) for s in servers))
+        result = self.run_client("--cluster", path, stdin="LEADER\nexit\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("LEADER 7 5002", result.stdout)
+        self.assertIn("term 7, leader 5002", result.stdout)
+        self.assertIn("LEADER (Level 5)", result.stdout)  # komut listesinde görünüyor
 
 
 if __name__ == "__main__":
