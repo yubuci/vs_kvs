@@ -709,3 +709,61 @@ Hedef: Level 4'te bir sunucu çökünce sistem bunu fark etmiyor. Level 5'in ilk
 - Tespit süresi: medyan 1,58 sn, en az 1,37, en çok 1,84 sn (20 değer). Linux'tan ~0,3 sn yavaş: Windows kapalı bir porta bağlanmayı hemen reddetmiyor, her kaçan PING 0,3 sn'lik timeout'u bekliyor. Bu yüzden değerler hesapladığımız üst sınıra (1,8 sn) yakın; plandaki "~1,5–2 sn" tahmini de bu davranışa karşılık geliyor. 1,84 sn sınırı 0,04 sn aşıyor (thread zamanlaması); betiğin 0,2 sn'lik payı içinde.
 - Yanlış alarm: 300 client, 60 sn, ~25.000 istek/sn (toplam 1,51 milyon), hiç başarısız istek yok, 0 yanlış alarm.
 - Rapor için: Linux ve Windows değerleri yan yana bir tabloda; fark, Windows'ta 0,3 sn'lik bağlanma timeout'unun neden gerekli olduğunu da gösteriyor (timeout olmasa Windows'un ~2 sn'lik reddi her kaçan PING'i uzatırdı).
+
+## 2026-12-06 (Öğrenci3, Level 5: view, onarım, geri katılma, kaos testi, ölçümler)
+
+### server/repair.py: ViewManager (plan 3.6)
+- **Arayüz plandaki ile birebir aynı:** `ViewManager(node, my_port, all_ports, mode, vnodes, replicator)`, `owners`, `handle_view`, `propose`, `repair_push`, `rejoin`, `view`. `server.py`'ye dokunmadım: `_optional` yeni modülü kendiliğinden buluyor, `PendingViews` artık devrede değil.
+- **Sahiplik view'a göre:** `make_owners(mode, view'daki sunucular, min(N, len(view)), vnodes)`. Tam view'da (başlangıç ve geri katılmadan sonra) Level 4'ün kendi `node.owners` fonksiyonu aynen kullanılıyor, yani her key Level 4 ve client ile birebir aynı yerde. View'daki sunucu sırası yapılandırma dosyasındaki sıra (modn için önemli).
+- **View tek bir tuple olarak değişiyor:** `(view_id, üyeler, owners_fn)` kilit altında yenisiyle değiştiriliyor. `owners()` kilitsiz okuyor: tek attribute okuması CPython'da atomik ve tuple hiç değişmiyor; okuyan ya eski ya yeni view'ı görür, karışığını değil.
+- **`handle_view`:** eski id → `ERR STALE <güncel id>`; aynı id + aynı üyeler → `OK` (leader iki kez gönderdi); aynı id + farklı üyeler → `ERR STALE`; dosyada olmayan port → `ERR UNKNOWN`; daha yeni id → uygula, onarımı başlat.
+- **`propose`:** üyeler değişmediyse hiçbir şey göndermiyor (Öğrenci1'in notu: aynı üyelikle arka arkaya iki çağrı geliyor). Tek istisna: **yeni bir leader** (view_id'deki term'den büyük term) aynı üyeleri bir kez yeni id ile duyuruyor, son VIEW'u kaçırmış bir sunucu olursa yakalasın. Başlangıç view'ı (id 0) hiç duyurulmuyor. `view_id = max(term × 1000, eski id) + 1`, yani sadece artıyor. Gönderme sırası: önce eski üyeler, en son yeni katılan.
+- **Onarım ayrı bir worker thread'inde:** `handle_view` leader'ın VIEW bağlantısında çalışıyor; onarım içeride yapılsaydı leader bir sonraki sunucuya VIEW göndermek için onarımın bitmesini beklerdi.
+- **`repair_push`:** kendi deposundaki her key için eski ve yeni view'daki sahipler hesaplanıyor; yalnızca **yeni** sahiplere (önceden sahip değil, kendisi değil) kayıtlı seq ile REPL gidiyor. İki eski sahip aynı key'i gönderirse `apply_replicated` büyük seq'i tutuyor. `ERR FULL` sayılıyor, onarım durmuyor.
+
+### Bulunan sorunlar ve kararlar
+- **Yarış: VIEW'u henüz almamış sunucuya REPL.** Leader VIEW'u sırayla gönderiyor. A yeni view'ı alıp hemen B'ye REPL gönderirse, B hâlâ eski view'dadır, `ERR WRONG_NODE` der ve A'nın Replicator'ı B'yi "behind" yapar (sonraki Level 4 yazmaları da B'yi atlar). Çözüm iki parça: (1) onarım 0,2 sn bekledikten sonra başlıyor (`SETTLE`); tek makinede bütün üyeler o sürede view'ı almış oluyor. (2) Yine de başarısız olan REPL'ler, hedef hâlâ view'daysa `mark_alive` + 0,3 sn sonra tekrar deneniyor (en fazla 2 tur). View'dan çıkmış hedefe tekrar denenmiyor.
+- **Yeniden başlayan sunucu "dışarıda olduğunu" bilemiyor.** Yeni süreç başlangıç view'ıyla (id 0, herkes, kendisi dahil) açılıyor; gelen tam view'da "önceden de üyeydim" görünüyor ve geri katılma tetiklenmiyordu. Kural: (a) eski view'da yoktum, yenisinde varım → geri katılma; (b) **id hâlâ 0 iken tam view geldi** → geri katılma. (b)'nin gerekçesi: hayatta kalanlar arızadan sonra sunucusuz view'ı almış olur (id > 0). Tam bir view'ı id 0 ile alan, aradaki view'ları kaçırmış, yani yeniden başlamış sunucudur. İlk arızada hayatta kalan (id 0) daha küçük bir view alır → geri katılma yok, verisi zaten onda. Uçtan uca logda doğrulandı: `view 2002 applied: [...] (was 0: [...])` → `rejoin: READY with 55 entries`.
+- **Geri katılan sunucu `ready = False`'u hemen alıyor** (`handle_view` içinde, worker'ı beklemeden): çekeceği key'ler için NOT_FOUND demesin.
+- **Geri katılmada yalnızca view'daki eşler soruluyor:** view dışındaki sunucu kapalıdır; Windows'ta ona bağlanmak SYNC timeout'una kadar sürebilir.
+- **Leader düşünce seçim ve tespit paralel:** yeni leader seçilir seçilmez `propose` ediyor. O anda kendi detector'ı eski leader'ı henüz "down" görmediyse aynı üyeleri yeni term'le duyuruyor (zararsız, onarılacak bir şey yok), tespit gelince ikinci `propose` asıl view'ı getiriyor. Bu yüzden ölçümde view zamanı = max(seçim, tespit).
+
+### Testler
+- `tests/test_repair.py`, 31 test (ağsız, sahte replicator):
+  - Başlangıç view'ında sahiplik = Level 4 (ring ve modn); view [a, b]'de her key'in sahipleri a ve b; tek sunucuda tek sahip; yalnızca düşenin key'leri yer değiştiriyor; tam view'a dönünce yine Level 4.
+  - `repair_push` yalnızca eksik yeni sahiplere, kendine değil; kayıtlı seq ile; değişiklik yoksa hiç gönderim yok; `ERR FULL` sayılıyor ve her key deneniyor; geri katılana kendi key'leri gidiyor ve `mark_alive` çağrılıyor.
+  - Eski/aynı view_id kuralları, depo ve view değişmiyor; bilinmeyen port.
+  - Tekrar deneme: ilk REPL düşünce ikinci turda gidiyor; view'dan çıkan hedefe tekrar yok.
+  - `propose`: değişiklik yoksa gönderim yok, view_id kuralı, sıra (eski üyeler önce, yeni katılan en son), yeni leader'ın tek seferlik duyurusu, id hiç küçülmüyor, cevap vermeyen üye `propose`'u durdurmuyor.
+  - Geri katılma: view'a geri alınan SYNCING iken çekiyor, sonra READY; id 0 + tam view → geri katılma; ilk arızada hayatta kalan → yok; yalnızca view'daki eşlerden; `recover` hata verse de READY'de kalmıyor.
+  - `server.execute` ile: VIEW kancası, view dışındaki sunucu `ERR WRONG_NODE <view'daki ilk sahip>`, yeni sahip REPL kabul ediyor.
+- `tests/test_self_healing.py`, 7 test (gerçek 3 sunucu, geçici `self_healing: true` dosyası): başlangıçta tek leader + tam view; follower düşünce her key iki kopyada (STATS 120 / 120); leader düşünce yeni leader (büyük term) + onarım; yeniden başlayan sunucu kendi key'lerini veriyor (düştüğü sırada yazılanlar dahil); onarımdan sonra ikinci arızada kayıp yok; **kaos testi** (10 tur rastgele öldür/başlat, turlar arasında 5 yeni key + 5 güncelleme, sonunda her key tam view'daki iki sahibinde de doğru değerle); `self_healing` olmayan dosyada PING yok, onarım yok, sahiplik Level 4.
+  - Kaos testinin tohumu `CHAOS_SEED` ile değiştirilebilir; 5, 11 ve 23 ile geçti.
+- Tüm testler: **561 test, Linux 88 sn, iki çalıştırmada da OK.**
+- Test sırasında bulunan hata (testte): leader öldürüldükten hemen sonra hayatta kalanlar birkaç yüz ms boyunca hâlâ ölü leader'ı söylüyor. "Yeni leader" beklenirken artık yalnızca canlı bir sunucu leader sayılıyor.
+
+### Ölçüm: tests/measure_repair.py (Linux; Windows'ta tekrarlanacak)
+- Düzenek: 3 sunucu, 200 key. Bir sunucu öldürülüyor; "iki kopya" dışarıdan ölçülüyor: düşenin key'lerinin **hepsi** iki hayatta kalandan da `VALUE` ile okunuyor. GET kullanılıyor, STATS değil: temizlik olmadığı için (bölüm 9) geri katılmadan sonra hayatta kalanlar zaten 200 key tutuyor olabilir; GET yalnızca key hem depoda hem de güncel view'da sahibiyse `VALUE` döndürüyor. Ara adımlar (tespit, seçim, view, onarım bitti) sunucu loglarından.
+- Sonuç (06.12, Linux, 2 × 5 tekrar + 2 tekrarlık deneme):
+  - **Leader olmayan düşünce:** tespit ~1,0–1,35 sn, view tespitle aynı ms, iki kopya medyan ~1,5 sn (1,28–1,66). Beklenen 1,5–2,5 sn: alt sınırda, çünkü Linux kapalı porta bağlanmayı hemen reddediyor (Öğrenci1'in tespit ölçümüyle aynı neden).
+  - **Leader düşünce:** yeni leader ~1,2–2,2 sn, iki kopya medyan ~1,7 sn (1,56–2,40). Beklenen 3–5 sn'den **belirgin hızlı.** Plan seçim ve tespiti art arda saymıştı; gerçekte ikisi aynı anda işliyor (seçim süresi son LEAD'den, tespit son PONG'dan sayılıyor) ve yeni leader seçilir seçilmez `propose` ediyor. Doğru tahmin: max(seçim, tespit) + 0,2 sn bekleme + onarım.
+  - Onarımın kendisi (REPL'ler) ~120–150 key için 3–6 ms; süreyi tespit/seçim ve 0,2 sn'lik bekleme belirliyor.
+- **Kapasite (300 key, bir follower öldürüldü):** iki hayatta kalan da `STATS 256`'da durdu; 212 key iki kopyada, **88 key tek kopyada** (her biri 44 key'i reddetti, kümeler ayrık); onarımda 88 REPL `ERR FULL` aldı. Beklenen tam olarak buydu: 300 − 256 = 44 sunucu başına.
+
+### Windows'ta ilk çalıştırma (06.12)
+- 561 testten yalnızca kaos testi bir kez düştü: 71 kopya eksikti, hepsi tek sunucuda (≈ ilk yeniden başlatma turundaki ~107 key'in 2/3'ü). Tahmin: geri katılan sunucu SYNCING'de kaldı ya da key'lerini alamadı; kesin neden görülemedi.
+- Önlem: `_change_task`'te geri katılma artık `finally` içinde; onarım sırasında bir hata olsa da sunucu çekip READY oluyor (önceden sonsuza kadar `ERR SYNCING` diyebilirdi).
+- Test artık sunucu loglarını dosyaya yazıyor; başarısız olursa her sunucunun ilgili log satırlarını ve eksik sunucunun GET cevabını gösteriyor.
+- Sonra Windows'ta kaos testi 3/3 geçti. Hata bir daha görülürse mesajdaki loglar nedeni gösterecek.
+
+### Açık / başkaları için notlar
+- **Öğrenci1:** `server.py`'deki `PendingViews` ve `TODO(Level 5)` artık silinebilir (yalnızca `tests/test_server.py` onu açıkça kullanıyor).
+- **Öğrenci1 (bilinen pencere):** yeniden başlayan sunucunun açılış toparlanması (Level 4 `on_ready`) 0 kayıt alıyor, çünkü diğerleri onu henüz view'a almadı; sonra `ready = True` oluyor ve VIEW gelene kadar (Linux'ta ~0,2–0,7 sn) kendi key'leri için NOT_FOUND diyebilir. VIEW gelince SYNCING'e geçip doğru veriyi çekiyor. Kesin çözüm `on_ready`'de olurdu (self-healing'de ilk VIEW'u ya da leader'ın onayını beklemek), ama ilk açılışta hiç VIEW gelmediği için basit değil; rapora "bilinen sınır" olarak yazılabilir.
+- **Ortak iş (bölüm 9, temizlik):** geri katılmadan sonra eski sahipler key'leri silmiyor; STATS toplamı 2 × key'den büyük kalıyor. Ayrıca bu eski kopyalar sonradan tekrar sahip olunduğunda (başka bir arızada), yeni sahipten gelen REPL'e kadar kısa süre eski değeri döndürebilir.
+- **Level 4'ten kalan:** Replicator bir hedefi "behind" yapınca o hedefin sahibi olmaya devam ettiği key'lere yapılan yazmalar ona gitmiyor; onarım yalnızca sahipliği değişen key'leri gönderiyor. Tekrar deneme bu durumu daraltıyor ama kapatmıyor.
+- **Windows'ta (Aşama C):** `python -m tests.measure_repair --csv docs/messung_selbstheilung.csv` ve ardından `python -m tests.plot_figures` → `docs/figures/abb_selbstheilung.png/.pdf` (zaman çizelgesi: arıza → tespit → seçim → view → 2 kopya, leader ve leader olmayan için).
+
+### Rapor notu (Öğrenci3)
+- Evaluation (5): Level 4'te arızadan sonra key'ler süresiz tek kopyada kalıyordu (ikinci arıza = kayıp); Level 5'te ~1,5–2,5 sn içinde iki kopya, kaos testinde kayıp yok. Bedeli: arıza sırasında kapasite 256 key (ölçüldü: 300 key'de 88'i tek kopyada), sürekli PING/LEAD trafiği.
+- Tahmin ile ölçüm farkı (leader düşünce 3–5 sn yerine ~1,7 sn) iyi bir "önce tahmin, sonra ölçüm" örneği: hata hesapta (paralel olayları seri saymak), sistemde değil.
+- Tasarım: merkezi onarım listesi yok; her sunucu kendi deposunu iter, tekrarlar seq sayesinde zararsız (idempotent).
