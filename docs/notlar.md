@@ -756,6 +756,14 @@ Hedef: Level 4'te bir sunucu çökünce sistem bunu fark etmiyor. Level 5'in ilk
 - Test artık sunucu loglarını dosyaya yazıyor; başarısız olursa her sunucunun ilgili log satırlarını ve eksik sunucunun GET cevabını gösteriyor.
 - Sonra Windows'ta kaos testi 3/3 geçti. Hata bir daha görülürse mesajdaki loglar nedeni gösterecek.
 
+### Ölçüm, Windows (09.12, Windows 11, 10 + 10 tekrar)
+- **Leader olmayan düşünce:** tespit medyan 1,44 sn (1,35–1,66), iki kopya medyan 1,70 sn (1,58–1,93). Beklenen 1,5–2,5 sn içinde.
+- **Leader düşünce:** tespit 1,47 sn (1,36–1,66), yeni leader 1,92 sn (1,62–4,71), iki kopya medyan 2,14 sn (1,90–4,95).
+- Linux'tan 0,2–0,45 sn yavaş: Windows kapalı porta bağlanmayı hemen reddetmiyor, her kaçan PING 0,3 sn timeout'u bekliyor (Öğrenci1'in tespit ölçümüyle aynı).
+- Aykırı değer: bir turda seçim 4,71 sn sürdü; büyük ihtimalle split vote ve ikinci seçim turu (logda doğrulanmadı). Bu tur bile 4,95 sn ile plandaki 3–5 sn içinde.
+- Kapasite: Linux ile birebir aynı (256 / 256, 212 key iki kopyada, 88 tek kopyada, 88 REPL `ERR FULL`).
+- Veri: `docs/messung_selbstheilung.csv`; grafik: `python -m tests.plot_figures` → `abb_selbstheilung`.
+
 ### Açık / başkaları için notlar
 - **Öğrenci1:** `server.py`'deki `PendingViews` ve `TODO(Level 5)` artık silinebilir (yalnızca `tests/test_server.py` onu açıkça kullanıyor).
 - **Öğrenci1 (bilinen pencere):** yeniden başlayan sunucunun açılış toparlanması (Level 4 `on_ready`) 0 kayıt alıyor, çünkü diğerleri onu henüz view'a almadı; sonra `ready = True` oluyor ve VIEW gelene kadar (Linux'ta ~0,2–0,7 sn) kendi key'leri için NOT_FOUND diyebilir. VIEW gelince SYNCING'e geçip doğru veriyi çekiyor. Kesin çözüm `on_ready`'de olurdu (self-healing'de ilk VIEW'u ya da leader'ın onayını beklemek), ama ilk açılışta hiç VIEW gelmediği için basit değil; rapora "bilinen sınır" olarak yazılabilir.
